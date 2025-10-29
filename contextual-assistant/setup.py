@@ -41,18 +41,62 @@ def install_dependencies():
     print("📦 Installing Python dependencies...")
     
     # Upgrade pip first
-    if not run_command(f"{sys.executable} -m pip install --upgrade pip", "Upgrading pip"):
+    if not run_command(f"{sys.executable} -m pip install --upgrade pip setuptools wheel", "Upgrading pip"):
         return False
     
-    # Install requirements
-    if not run_command(f"{sys.executable} -m pip install -r requirements.txt", "Installing dependencies"):
-        return False
+    # Install base packages that need specific versions to avoid conflicts
+    base_packages = [
+        "numpy==1.24.3",  # Install numpy first as many packages depend on it
+        "packaging==23.2",  # Required by multiple packages
+        "pydantic==2.5.0",
+        "sqlalchemy==2.0.23"
+    ]
+    
+    for package in base_packages:
+        # Wrap package spec in quotes to handle special characters in PowerShell
+        if not run_command(f'{sys.executable} -m pip install "{package}"', f"Installing {package}"):
+            print(f"❌ Failed to install {package}")
+            return False
+    
+    # Install huggingface packages in the correct order
+    hf_packages = [
+        "huggingface-hub==0.16.4",
+        "tokenizers==0.14.1",
+        "transformers==4.34.0"
+    ]
+    
+    for package in hf_packages:
+        if not run_command(f"{sys.executable} -m pip install {package}", f"Installing {package}"):
+            print(f"⚠️  Warning: Failed to install {package}")
+            # Continue as we might have a working version
+    
+    # Install remaining requirements
+    if not run_command(f"{sys.executable} -m pip install -r requirements.txt", "Installing remaining dependencies"):
+        print("⚠️  Warning: Some packages might have failed to install")
+        # Continue as core packages are already installed
     
     return True
 
 def download_spacy_model():
-    """Download spaCy English model"""
-    return run_command(f"{sys.executable} -m spacy download en_core_web_sm", "Downloading spaCy English model")
+    """Download spaCy English model if not already installed"""
+    print("🔍 Checking spaCy model...")
+    try:
+        import spacy
+        nlp = spacy.load("en_core_web_sm")
+        print("✅ spaCy model already installed and working")
+        return True
+    except:
+        print("📥 spaCy model not found, downloading...")
+        # First ensure we have the right numpy version
+        if not run_command(f"{sys.executable} -m pip install numpy==1.24.3", "Installing compatible numpy version"):
+            return False
+            
+        # Install specific spaCy version from requirements
+        if not run_command(f"{sys.executable} -m pip install spacy==3.7.2", "Installing spaCy"):
+            return False
+            
+        # Download the English model
+        return run_command(f"{sys.executable} -m spacy download en_core_web_sm", "Downloading spaCy English model")
 
 def setup_environment():
     """Set up environment variables"""
@@ -88,23 +132,51 @@ def test_installation():
     print("🧪 Testing installation...")
     
     try:
-        # Test imports
+        # Test core dependencies
+        print("Testing core dependencies...")
+        import langchain
+        import pydantic
+        import sqlalchemy
+        print("✅ Core dependencies import successfully")
+        
+        # Test NLP dependencies
+        print("Testing NLP dependencies...")
+        import spacy
+        import transformers
+        import torch
+        import sentence_transformers
+        nlp = spacy.load("en_core_web_sm")
+        print("✅ NLP dependencies and models load successfully")
+        
+        # Test utility packages
+        print("Testing utility packages...")
+        import pandas
+        import numpy
+        import dateparser
+        import fuzzywuzzy
+        print("✅ Utility packages import successfully")
+        
+        # Test web interface packages
+        print("Testing web interface packages...")
+        import streamlit
+        import typer
+        import rich
+        print("✅ Web interface packages import successfully")
+        
+        # Test project modules
+        print("Testing project modules...")
         from src.agents.ingestion_agent import IngestionAgent
         from src.storage.database import DatabaseManager
-        print("✅ Core modules import successfully")
-        
-        # Test database creation
         db_manager = DatabaseManager()
-        print("✅ Database initialization successful")
+        print("✅ Project modules import successfully")
         
-        # Test spaCy model
-        import spacy
-        nlp = spacy.load("en_core_web_sm")
-        print("✅ spaCy model loads successfully")
-        
-        print("🎉 Installation test passed!")
+        print("🎉 All installation tests passed!")
         return True
         
+    except ImportError as e:
+        print(f"❌ Import test failed: {str(e)}")
+        print("Try running: pip install -r requirements.txt")
+        return False
     except Exception as e:
         print(f"❌ Installation test failed: {str(e)}")
         return False

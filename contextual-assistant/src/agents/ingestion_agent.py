@@ -16,7 +16,7 @@ import json
 
 from ..models.schemas import (
     ProcessingResult, CardCreate, CardEntity, CardResponse, 
-    EnvelopeCreate, EnvelopeResponse, CardType, Priority, Status
+    EnvelopeCreate, EnvelopeResponse, CardType, Status
 )
 from ..nlp.processor import NLPPipeline, NLPConfig
 from ..storage.database import DatabaseManager, Card, Envelope, Keyword, UserContext
@@ -25,6 +25,7 @@ from sqlalchemy import func
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+logger.setLevel(logging.WARNING)  # Set to WARNING to reduce output
 
 class IngestionAgent:
     """
@@ -151,7 +152,7 @@ class IngestionAgent:
             processing_time = int((datetime.now() - start_time).total_seconds() * 1000)
             result.processing_time_ms = processing_time
             
-            logger.info(f"Successfully processed note in {processing_time}ms")
+            logger.debug(f"Successfully processed note in {processing_time}ms")
             return result
             
         except Exception as e:
@@ -191,6 +192,8 @@ class IngestionAgent:
     def _process_with_nlp(self, note_text: str) -> ProcessingResult:
         """Process note using local NLP pipeline"""
         
+        start_time = datetime.now()
+        
         # Get existing envelopes for matching
         session = self.db_manager.get_session()
         try:
@@ -200,9 +203,11 @@ class IngestionAgent:
             nlp_result = self.nlp_pipeline.process(note_text, existing_envelopes)
             
             if not nlp_result["success"]:
+                processing_time = int((datetime.now() - start_time).total_seconds() * 1000)
                 return ProcessingResult(
                     success=False,
-                    error_message=nlp_result.get("error", "NLP processing failed")
+                    error_message=nlp_result.get("error", "NLP processing failed"),
+                    processing_time_ms=processing_time
                 )
             
             # Extract results
@@ -225,12 +230,14 @@ class IngestionAgent:
             card_response = self._convert_card_to_response(card, envelope)
             envelope_response = self._convert_envelope_to_response(envelope) if envelope else None
             
+            processing_time = int((datetime.now() - start_time).total_seconds() * 1000)
             return ProcessingResult(
                 success=True,
                 card=card_response,
                 envelope=envelope_response,
                 confidence_scores=classification.confidence_scores,
-                extracted_entities=entities.dict()
+                extracted_entities=entities.dict(),
+                processing_time_ms=processing_time
             )
             
         finally:
@@ -257,11 +264,20 @@ class IngestionAgent:
         """Handle envelope creation or selection"""
         
         if envelope_match.should_create_new:
-            # Create new envelope
+            base_name = envelope_match.suggested_name or "General"
+            final_name = base_name
+            counter = 1
+
+            # Check if an envelope with this name already exists
+            while session.query(Envelope).filter(Envelope.name == final_name).first():
+                final_name = f"{base_name}_{counter}"
+                counter += 1
+            
+            # Create new envelope with unique name
             envelope = Envelope(
-                name=envelope_match.suggested_name or "General",
+                name=final_name,
                 envelope_type=envelope_match.suggested_type.value if envelope_match.suggested_type else "general",
-                description=f"Auto-created for: {envelope_match.suggested_name}"
+                description=f"Auto-created for: {base_name}"
             )
             session.add(envelope)
             session.flush()  # Get the ID
@@ -310,9 +326,6 @@ class IngestionAgent:
     ) -> Card:
         """Create a card from NLP results"""
         
-        # Determine priority based on keywords and urgency indicators
-        priority = self._determine_priority(note_text, entities)
-        
         # Extract the first date as due date
         due_date = entities.dates[0] if entities.dates else None
         
@@ -327,7 +340,6 @@ class IngestionAgent:
             content=note_text,
             description=self._create_description(note_text, entities),
             card_type=classification.predicted_type.value,
-            priority=priority.value,
             status=Status.PENDING.value,
             assignee=assignee,
             due_date=due_date,
@@ -365,23 +377,7 @@ class IngestionAgent:
         
         return card
     
-    def _determine_priority(self, text: str, entities) -> Priority:
-        """Determine priority based on text analysis"""
-        text_lower = text.lower()
-        
-        # Urgent indicators
-        if any(word in text_lower for word in ["urgent", "asap", "immediately", "emergency"]):
-            return Priority.URGENT
-        
-        # High priority indicators
-        if any(word in text_lower for word in ["important", "critical", "deadline", "due"]):
-            return Priority.HIGH
-        
-        # Low priority indicators
-        if any(word in text_lower for word in ["maybe", "sometime", "eventually", "when possible"]):
-            return Priority.LOW
-        
-        return Priority.MEDIUM
+    # Priority system removed
     
     def _create_description(self, text: str, entities) -> str:
         """Create a clean description from the raw text"""
@@ -452,7 +448,6 @@ class IngestionAgent:
             content=card.content,
             description=card.description,
             card_type=CardType(card.card_type),
-            priority=Priority(card.priority),
             status=Status(card.status),
             assignee=card.assignee,
             due_date=card.due_date,

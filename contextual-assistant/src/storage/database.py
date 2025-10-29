@@ -28,7 +28,6 @@ class Card(Base):
     content = Column(Text, nullable=False)  # Original raw text
     description = Column(Text, nullable=False)  # Processed description
     card_type = Column(String(20), nullable=False)  # Task, Reminder, Idea
-    priority = Column(String(10), default='medium')  # low, medium, high, urgent
     status = Column(String(20), default='pending')  # pending, in_progress, completed, cancelled
     
     # Extracted entities
@@ -131,7 +130,7 @@ class UserContext(Base):
     related_envelope = relationship("Envelope")
     
     # Context-specific data (JSON)
-    metadata = Column(Text)  # JSON for flexible context storage
+    context_data = Column(Text)  # JSON for flexible context storage
     
     # Temporal information
     created_at = Column(DateTime, default=datetime.utcnow)
@@ -139,13 +138,13 @@ class UserContext(Base):
     last_referenced = Column(DateTime, default=datetime.utcnow)
     is_active = Column(Boolean, default=True)
     
-    def get_metadata(self):
-        """Parse metadata from JSON"""
-        return json.loads(self.metadata) if self.metadata else {}
+    def get_context_data(self):
+        """Parse context data from JSON"""
+        return json.loads(self.context_data) if self.context_data else {}
     
-    def set_metadata(self, metadata_dict):
-        """Store metadata as JSON"""
-        self.metadata = json.dumps(metadata_dict)
+    def set_context_data(self, data_dict):
+        """Store context data as JSON"""
+        self.context_data = json.dumps(data_dict)
 
 class ProcessingLog(Base):
     """
@@ -187,7 +186,6 @@ class ThinkingInsight(Base):
     # Action information
     is_actionable = Column(Boolean, default=False)
     suggested_action = Column(Text)
-    priority = Column(String(10), default='medium')
     
     # Status tracking
     is_dismissed = Column(Boolean, default=False)

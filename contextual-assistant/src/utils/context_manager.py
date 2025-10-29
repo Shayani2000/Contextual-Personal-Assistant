@@ -537,7 +537,7 @@ class ContextManager:
             name=context.name,
             description=context.description,
             relevance_score=context.relevance_score,
-            metadata=context.get_metadata(),
+            metadata=context.get_context_data(),
             related_envelope_id=context.related_envelope_id,
             created_at=context.created_at,
             updated_at=context.updated_at,

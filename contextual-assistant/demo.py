@@ -53,7 +53,6 @@ def demo_note_processing(agent):
             
             print(f"   ✅ Created {card.card_type.value.title()} card")
             print(f"   📋 Description: {card.description}")
-            print(f"   ⚡ Priority: {card.priority.value.title()}")
             
             if card.assignee:
                 print(f"   👤 Assignee: {card.assignee.title()}")
@@ -154,7 +153,6 @@ def demo_thinking_agent(thinking_agent):
                 print(f"\n{emoji} Insight {i}: {insight.title}")
                 print(f"   📝 {insight.description}")
                 print(f"   🎯 Confidence: {insight.confidence_score:.2f}")
-                print(f"   ⚡ Priority: {insight.priority.value.title()}")
                 
                 if insight.suggested_action:
                     print(f"   💡 Action: {insight.suggested_action}")

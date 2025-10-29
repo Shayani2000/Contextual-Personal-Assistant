@@ -17,7 +17,7 @@ from ..storage.database import (
 )
 from ..models.schemas import (
     ThinkingInsightCreate, ThinkingInsightResponse, 
-    InsightType, Priority, CardType, Status
+    InsightType, CardType, Status
 )
 
 logging.basicConfig(level=logging.INFO)
@@ -92,7 +92,6 @@ class ThinkingAgent:
                     confidence_score=insight_create.confidence_score,
                     is_actionable=insight_create.is_actionable,
                     suggested_action=insight_create.suggested_action,
-                    priority=insight_create.priority.value,
                     expires_at=insight_create.expires_at
                 )
                 
@@ -135,7 +134,6 @@ class ThinkingAgent:
                     ThinkingInsight.expires_at > datetime.utcnow()
                 )
             ).order_by(
-                desc(ThinkingInsight.priority),
                 desc(ThinkingInsight.confidence_score),
                 desc(ThinkingInsight.created_at)
             ).limit(limit).all()
@@ -216,9 +214,8 @@ class ThinkingAgent:
                         related_card_ids=[completed_task.id, related_pending.id],
                         related_envelope_ids=[completed_task.envelope_id],
                         is_actionable=True,
-                        suggested_action=f"Start working on: {related_pending.description}",
-                        priority=self._determine_insight_priority(related_pending.priority),
-                        expires_at=datetime.utcnow() + timedelta(days=7)
+                    suggested_action=f"Start working on: {related_pending.description}",
+                    expires_at=datetime.utcnow() + timedelta(days=7)
                     )
                     insights.append(insight)
         
@@ -243,7 +240,6 @@ class ThinkingAgent:
                 related_envelope_ids=[task.envelope_id] if task.envelope_id else [],
                 is_actionable=True,
                 suggested_action=f"Prioritize: {task.description}",
-                priority=Priority.HIGH,
                 expires_at=task.due_date
             )
             insights.append(insight)
@@ -270,7 +266,6 @@ class ThinkingAgent:
                     related_envelope_ids=[],
                     is_actionable=True,
                     suggested_action=f"Create a new envelope for '{keyword_group}' theme",
-                    priority=Priority.MEDIUM,
                     expires_at=datetime.utcnow() + timedelta(days=14)
                 )
                 insights.append(insight)
@@ -289,7 +284,6 @@ class ThinkingAgent:
                     related_envelope_ids=[],
                     is_actionable=True,
                     suggested_action=f"Review and prioritize tasks for {person.title()}",
-                    priority=Priority.HIGH,
                     expires_at=datetime.utcnow() + timedelta(days=7)
                 )
                 insights.append(insight)
@@ -307,7 +301,6 @@ class ThinkingAgent:
                 related_envelope_ids=[envelope.id],
                 is_actionable=True,
                 suggested_action=f"Review and split '{envelope.name}' envelope",
-                priority=Priority.LOW,
                 expires_at=datetime.utcnow() + timedelta(days=30)
             )
             insights.append(insight)
@@ -337,7 +330,6 @@ class ThinkingAgent:
                 related_envelope_ids=[],
                 is_actionable=True,
                 suggested_action=f"Reschedule or redistribute tasks for {person.title()} on {date.strftime('%Y-%m-%d')}",
-                priority=Priority.HIGH,
                 expires_at=date
             )
             insights.append(insight)
@@ -356,7 +348,6 @@ class ThinkingAgent:
                     related_envelope_ids=[],
                     is_actionable=True,
                     suggested_action="Review and merge or clarify duplicate tasks",
-                    priority=Priority.MEDIUM,
                     expires_at=datetime.utcnow() + timedelta(days=14)
                 )
                 insights.append(insight)
@@ -387,7 +378,6 @@ class ThinkingAgent:
                 related_envelope_ids=[],
                 is_actionable=True,
                 suggested_action="Review old pending tasks and update or remove as needed",
-                priority=Priority.MEDIUM,
                 expires_at=datetime.utcnow() + timedelta(days=7)
             )
             insights.append(insight)
@@ -405,7 +395,6 @@ class ThinkingAgent:
                 related_envelope_ids=[envelope.id],
                 is_actionable=True,
                 suggested_action=f"Review and possibly archive '{envelope.name}' envelope",
-                priority=Priority.LOW,
                 expires_at=datetime.utcnow() + timedelta(days=30)
             )
             insights.append(insight)
@@ -540,15 +529,6 @@ class ThinkingAgent:
         
         return inactive_envelopes
     
-    def _determine_insight_priority(self, card_priority: str) -> Priority:
-        """Map card priority to insight priority"""
-        priority_map = {
-            Priority.URGENT.value: Priority.HIGH,
-            Priority.HIGH.value: Priority.HIGH,
-            Priority.MEDIUM.value: Priority.MEDIUM,
-            Priority.LOW.value: Priority.LOW
-        }
-        return priority_map.get(card_priority, Priority.MEDIUM)
     
     def _convert_insight_to_response(self, insight: ThinkingInsight) -> ThinkingInsightResponse:
         """Convert database insight to response model"""
@@ -562,7 +542,6 @@ class ThinkingAgent:
             related_envelope_ids=insight.get_related_envelope_ids(),
             is_actionable=insight.is_actionable,
             suggested_action=insight.suggested_action,
-            priority=Priority(insight.priority),
             is_dismissed=insight.is_dismissed,
             is_acted_upon=insight.is_acted_upon,
             created_at=insight.created_at,

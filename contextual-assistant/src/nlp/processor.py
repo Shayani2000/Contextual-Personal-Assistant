@@ -326,7 +326,7 @@ class EnvelopeMatcher:
         """Use semantic similarity for envelope matching"""
         
         # Create embedding for the input text
-        input_embedding = self.sentence_model.encode([text])
+        input_embedding = self.sentence_model.encode([text], show_progress_bar=False)
         
         best_match = None
         best_score = 0.0
@@ -334,7 +334,7 @@ class EnvelopeMatcher:
         for envelope in existing_envelopes:
             # Create envelope text for comparison
             envelope_text = f"{envelope['name']} {envelope.get('description', '')}"
-            envelope_embedding = self.sentence_model.encode([envelope_text])
+            envelope_embedding = self.sentence_model.encode([envelope_text], show_progress_bar=False)
             
             # Calculate similarity
             similarity = cosine_similarity(input_embedding, envelope_embedding)[0][0]
