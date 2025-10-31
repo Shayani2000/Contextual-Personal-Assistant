@@ -6,11 +6,23 @@ Demonstrates the key features with sample data
 
 import time
 import random
+import os
 from pathlib import Path
+from dotenv import load_dotenv
 
 from src.agents.ingestion_agent import IngestionAgent
 from src.agents.thinking_agent import ThinkingAgent
 from src.utils.context_manager import ContextManager
+
+# Load environment variables from .env file
+load_dotenv()
+
+# Verify OpenRouter API key is loaded
+api_key = os.getenv("OPENROUTER_API_KEY")
+if not api_key:
+    print("⚠️ Warning: OPENROUTER_API_KEY not found in environment variables")
+else:
+    print("✅ OpenRouter API key loaded successfully")
 
 def print_header(title):
     """Print a formatted header"""
@@ -110,7 +122,11 @@ def demo_context_analysis(context_manager):
         evolution = analysis["context_evolution"]
         print(f"\n📈 Context Evolution:")
         print(f"   • Total contexts: {evolution['total_contexts']}")
-        print(f"   • Growth rate: {evolution['growth_rate']:.1f}%")
+        if evolution.get("growth_rates"):
+            avg_growth = sum(evolution["growth_rates"].values()) / len(evolution["growth_rates"])
+            print(f"   • Average growth rate: {avg_growth:.1f}%")
+        else:
+            print("   • Growth rate not available")
         
     except Exception as e:
         print(f"❌ Context analysis failed: {str(e)}")
@@ -119,9 +135,10 @@ def demo_thinking_agent(thinking_agent):
     """Demonstrate thinking agent insights"""
     print_header("DEMO: Thinking Agent Analysis")
     
-    print_step(1, "Running intelligent analysis...")
+    print_step(1, "Running LLM-powered intelligent analysis...")
     
     try:
+        print("🤖 Analyzing data with AI...")
         # Run analysis
         results = thinking_agent.run_analysis()
         
@@ -141,21 +158,21 @@ def demo_thinking_agent(thinking_agent):
         insights = thinking_agent.get_active_insights(limit=5)
         
         if insights:
-            for i, insight in enumerate(insights, 1):
+            for i, insight in enumerate(insights.get("insights", []), 1):
                 type_emojis = {
                     "next_step": "➡️",
                     "recommendation": "💡",
                     "conflict": "⚠️",
                     "optimization": "⚡"
                 }
-                emoji = type_emojis.get(insight.insight_type.value, "💭")
+                emoji = type_emojis.get(str(insight.get("insight_type", "")), "💭")
                 
-                print(f"\n{emoji} Insight {i}: {insight.title}")
-                print(f"   📝 {insight.description}")
-                print(f"   🎯 Confidence: {insight.confidence_score:.2f}")
+                print(f"\n{emoji} Insight {i}: {insight.get('title', '')}")
+                print(f"   📝 {insight.get('description', '')}")
+                print(f"   🎯 Confidence: {insight.get('confidence_score', 0):.2f}")
                 
-                if insight.suggested_action:
-                    print(f"   💡 Action: {insight.suggested_action}")
+                if insight.get("suggested_action"):
+                    print(f"   💡 Action: {insight.get('suggested_action')}")
         else:
             print("ℹ️  No insights generated (this is normal for a fresh system)")
             
@@ -229,8 +246,16 @@ def main():
         Path("./data").mkdir(exist_ok=True)
         
         # Initialize agents
+        print("📝 Initializing Ingestion Agent...")
         agent = IngestionAgent()
-        thinking_agent = ThinkingAgent()
+        
+        print("🤖 Initializing Thinking Agent with LLM capabilities...")
+        api_key = os.getenv("OPENROUTER_API_KEY")
+        if not api_key:
+            raise ValueError("OpenRouter API key is required. Please set OPENROUTER_API_KEY environment variable.")
+        thinking_agent = ThinkingAgent(api_key=api_key)
+        
+        print("🧠 Initializing Context Manager...")
         context_manager = ContextManager()
         
         print("✅ System initialized successfully!\n")

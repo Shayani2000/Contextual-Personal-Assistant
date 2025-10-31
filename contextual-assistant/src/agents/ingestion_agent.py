@@ -5,7 +5,7 @@ Main Ingestion & Organization Agent using LangChain framework
 from langchain.agents import Tool, AgentExecutor, create_react_agent
 from langchain.prompts import PromptTemplate
 from langchain.schema import BaseOutputParser
-from langchain_openai import ChatOpenAI
+from langchain_groq import ChatGroq
 from langchain_community.llms import HuggingFacePipeline
 
 import os
@@ -32,10 +32,21 @@ class IngestionAgent:
     Main agent responsible for processing raw notes into structured cards
     """
     
-    def __init__(self, database_url: str = None, openai_api_key: str = None):
+    def __init__(self, database_url: str = None, groq_api_key: str = None):
+        # Load environment variables if not already loaded
+        from dotenv import load_dotenv
+        load_dotenv()
+        
         self.db_manager = DatabaseManager(database_url or "sqlite:///./data/assistant.db")
         self.nlp_pipeline = NLPPipeline()
-        self.openai_api_key = openai_api_key or os.getenv("OPENAI_API_KEY")
+        
+        # Get API key with explicit logging
+        self.groq_api_key = groq_api_key or os.getenv("GROQ_API_KEY")
+        if self.groq_api_key:
+            logger.info("✅ Found Groq API key in environment")
+            logger.info(f"API Key starts with: {self.groq_api_key[:8]}...")
+        else:
+            logger.warning("⚠️ No Groq API key found in environment variables")
         
         # Initialize LangChain components
         self._setup_llm()
@@ -44,17 +55,74 @@ class IngestionAgent:
     
     def _setup_llm(self):
         """Setup the language model for the agent"""
-        if self.openai_api_key:
-            self.llm = ChatOpenAI(
-                api_key=self.openai_api_key,
-                model="gpt-3.5-turbo",
-                temperature=0.1
-            )
-            logger.info("Using OpenAI GPT-3.5-turbo for enhanced processing")
-        else:
-            # Fallback to local processing without LLM
+        from ..utils.llm_manager import LLMManager, LLMConfig
+        import requests
+        import time
+        
+        use_local_only = os.getenv("USE_LOCAL_ONLY", "false").lower() == "true"
+        
+        if use_local_only:
+            logger.info("🔧 Using local NLP processing only (LLM disabled)")
             self.llm = None
-            logger.info("No OpenAI API key provided, using local NLP processing only")
+            return
+            
+        if not self.groq_api_key:
+            logger.warning("No Groq API key provided - LLM processing will be disabled")
+            self.llm = None
+            return
+            
+        max_retries = 3
+        retry_delay = 1  # seconds
+        
+        for attempt in range(max_retries):
+            try:
+                # Check internet connectivity first
+                response = requests.get("https://api.groq.com/health", timeout=5)
+                
+                # Check Groq API response
+                if response.status_code != 200:
+                    logger.warning(f"⚠️ Groq API health check failed with status code: {response.status_code}")
+                    self.llm = None
+                    return
+                
+                config = LLMConfig(
+                    api_key=self.groq_api_key,
+                    temperature=0.1,  # Model will be loaded from environment
+                    max_tokens=4000  # Groq's recommended max tokens
+                )
+                self.llm = LLMManager(config)
+                logger.info("✨ LLM (Llama 3.3 70B) initialized successfully")
+                
+                # Test LLM with a simple query
+                test_result = self.llm.classify_card_type("Test task: call John")
+                if not test_result:
+                    raise RuntimeError("LLM test classification failed")
+                
+                logger.info("✅ LLM processing verified and ready")
+                return
+                
+            except requests.exceptions.RequestException as e:
+                if "SSLError" in str(e):
+                    logger.error("❌ SSL verification failed. Check your internet security settings.")
+                    break
+                elif "ConnectTimeout" in str(e) or "ConnectionError" in str(e):
+                    if attempt < max_retries - 1:
+                        logger.warning(f"⚠️ Connection attempt {attempt + 1} failed. Retrying in {retry_delay} seconds...")
+                        time.sleep(retry_delay)
+                        retry_delay *= 2  # Exponential backoff
+                        continue
+                    else:
+                        logger.error("❌ Failed to establish connection after multiple attempts")
+                else:
+                    logger.error(f"❌ API request failed: {str(e)}")
+                break
+                
+            except Exception as e:
+                logger.error(f"❌ Failed to initialize LLM: {str(e)}")
+                break
+        
+        logger.warning("⚠️ Falling back to local NLP processing")
+        self.llm = None
     
     def _setup_tools(self):
         """Setup tools for the LangChain agent"""
@@ -87,107 +155,144 @@ class IngestionAgent:
         ]
     
     def _setup_agent(self):
-        """Setup the LangChain agent"""
-        if not self.llm:
+        """Setup the agent"""
+        if not self.llm or not self.llm.client:
             # Skip agent setup if no LLM is available
             self.agent_executor = None
             return
         
-        template = """
-        You are an intelligent personal assistant that processes unstructured notes into organized information.
-        
-        Your task is to:
-        1. Analyze the input note and classify it as Task, Reminder, or Idea
-        2. Extract key entities like people, dates, locations, and keywords
-        3. Find the most appropriate envelope (category) for this note
-        4. Create a structured card with all the information
-        5. Update the user's context if needed
-        
-        Use the following tools to accomplish this:
-        {tools}
-        
-        Use the following format:
-        Question: the input note to process
-        Thought: think about what you need to do
-        Action: the action to take, should be one of [{tool_names}]
-        Action Input: the input to the action
-        Observation: the result of the action
-        ... (this Thought/Action/Action Input/Observation can repeat N times)
-        Thought: I now know the final answer
-        Final Answer: a JSON object with the processing results
-        
-        Question: {input}
-        
-        {agent_scratchpad}
-        """
-        
-        prompt = PromptTemplate.from_template(template)
-        
-        try:
-            self.agent_executor = create_react_agent(
-                llm=self.llm,
-                tools=self.tools,
-                prompt=prompt
-            )
-        except Exception as e:
-            logger.error(f"Failed to create agent: {e}")
-            self.agent_executor = None
+        # We'll use our LLM directly instead of through LangChain's agent framework
+        self.agent_executor = True  # Just a flag to indicate we can use LLM processing
     
     def process_note(self, note_text: str) -> ProcessingResult:
         """
-        Main method to process a raw note into a structured card
+        Main method to process a raw note into a structured card.
+        Tries LLM processing first, falls back to NLP if LLM fails.
         """
         start_time = datetime.now()
+        logger.info(f"Processing note: {note_text[:50]}...")
         
         try:
-            logger.info(f"Processing note: {note_text[:50]}...")
+            # Always try LLM first if available
+            if self.llm and self.llm.client:
+                try:
+                    logger.info("Attempting LLM processing...")
+                    result = self._process_with_llm(note_text)
+                    logger.info("Successfully processed with LLM")
+                    return result
+                except Exception as llm_error:
+                    logger.warning(f"LLM processing failed: {str(llm_error)}")
+                    logger.info("Falling back to NLP processing...")
             
-            if self.agent_executor and self.llm:
-                # Use LangChain agent for enhanced processing
-                result = self._process_with_agent(note_text)
-            else:
-                # Use local NLP processing
-                result = self._process_with_nlp(note_text)
+            # Fall back to NLP processing
+            result = self._process_with_nlp(note_text)
             
             processing_time = int((datetime.now() - start_time).total_seconds() * 1000)
             result.processing_time_ms = processing_time
-            
-            logger.debug(f"Successfully processed note in {processing_time}ms")
             return result
             
         except Exception as e:
             processing_time = int((datetime.now() - start_time).total_seconds() * 1000)
-            logger.error(f"Error processing note: {e}", exc_info=True)
+            logger.error(f"All processing methods failed: {e}", exc_info=True)
             
             return ProcessingResult(
                 success=False,
-                error_message=str(e),
+                error_message=f"Processing failed: {str(e)}",
                 processing_time_ms=processing_time
             )
     
-    def _process_with_agent(self, note_text: str) -> ProcessingResult:
-        """Process note using LangChain agent"""
+    def _process_with_llm(self, note_text: str) -> ProcessingResult:
+        """Process note using pure LLM processing"""
+        session = self.db_manager.get_session()
         try:
-            # Execute the agent
-            result = self.agent_executor.invoke({"input": note_text})
+            # Get current context for better processing
+            existing_envelopes = self._get_existing_envelopes(session)
+            user_context = self._get_current_context(session)
             
-            # Parse the agent's response
-            final_answer = result.get("output", "{}")
-            if isinstance(final_answer, str):
+            # Process note with full context
+            result = self.llm.process_note(
+                text=note_text,
+                current_envelopes=existing_envelopes,
+                user_context=user_context
+            )
+            
+            if not result:
+                raise RuntimeError("LLM processing failed")
+            
+            # Create or get envelope
+            envelope = self._handle_envelope_from_llm(
+                session, 
+                result["suggested_envelope"]["name"],
+                result["suggested_envelope"]["type"],
+                result["card"]["context_keywords"]
+            )
+            
+            # Create card
+            from datetime import datetime
+            
+            # Parse the date string if present
+            due_date = None
+            if result["card"]["date"] and result["card"]["date"] != "none":
                 try:
-                    parsed_result = json.loads(final_answer)
-                except json.JSONDecodeError:
-                    # Fallback to local processing if agent output is malformed
-                    return self._process_with_nlp(note_text)
-            else:
-                parsed_result = final_answer
+                    # Try to parse the date string
+                    if isinstance(result["card"]["date"], str):
+                        # Parse different possible date formats
+                        if ' ' in result["card"]["date"]:  # Has time component
+                            due_date = datetime.strptime(result["card"]["date"], '%Y-%m-%d %H:%M:%S')
+                        else:  # Date only
+                            due_date = datetime.strptime(result["card"]["date"], '%Y-%m-%d')
+                except ValueError as e:
+                    logger.warning(f"Failed to parse date string: {result['card']['date']}, error: {e}")
+                    due_date = None
             
-            # Convert to ProcessingResult
-            return self._convert_agent_result(parsed_result)
+            card = Card(
+                content=note_text,
+                description=result["card"]["description"],
+                card_type=result["card"]["type"].lower(),  # Ensure lowercase to match CardType enum
+                status=Status.PENDING.value,
+                assignee=result["card"]["assignee"] if result["card"]["assignee"] != "none" else None,
+                due_date=due_date,
+                envelope_id=envelope.id if envelope else None,
+                confidence_score=0.9  # High confidence for LLM processing
+            )
+            
+            # Add keywords to card
+            for keyword in result["card"]["context_keywords"]:
+                kw = session.query(Keyword).filter(Keyword.word == keyword.lower()).first()
+                if not kw:
+                    kw = Keyword(word=keyword.lower())
+                    session.add(kw)
+                    session.flush()
+                card.keywords.append(kw)
+            
+            session.add(card)
+            
+            # Update user context with new information
+            if result["new_context"]:
+                self._update_context_from_llm(session, result["new_context"], envelope)
+            
+            session.commit()
+            
+            # Create response
+            return ProcessingResult(
+                success=True,
+                card=self._convert_card_to_response(card, envelope),
+                envelope=self._convert_envelope_to_response(envelope) if envelope else None,
+                confidence_scores={result["card"]["type"].upper(): 0.9},
+                extracted_entities={
+                    "description": result["card"]["description"],
+                    "date": result["card"]["date"] if result["card"]["date"] != "none" else None,
+                    "assignee": result["card"]["assignee"] if result["card"]["assignee"] != "none" else None,
+                    "keywords": result["card"]["context_keywords"]
+                },
+                processing_time_ms=0  # Will be set by caller
+            )
             
         except Exception as e:
-            logger.warning(f"Agent processing failed, falling back to local NLP: {e}")
-            return self._process_with_nlp(note_text)
+            session.rollback()
+            raise RuntimeError(f"LLM processing failed: {str(e)}")
+        finally:
+            session.close()
     
     def _process_with_nlp(self, note_text: str) -> ProcessingResult:
         """Process note using local NLP pipeline"""
@@ -260,6 +365,143 @@ class IngestionAgent:
         
         return result
     
+    def _get_current_context(self, session: Session) -> Dict[str, List[str]]:
+        """Get current user context for LLM processing"""
+        context = {
+            "projects": [],
+            "people": [],
+            "companies": [],
+            "themes": []
+        }
+        
+        contexts = session.query(UserContext).filter(UserContext.is_active == True).all()
+        for ctx in contexts:
+            if ctx.context_type == "project":
+                context["projects"].append(ctx.name)
+            elif ctx.context_type == "person":
+                context["people"].append(ctx.name)
+            elif ctx.context_type == "company":
+                context["companies"].append(ctx.name)
+            elif ctx.context_type == "theme":
+                context["themes"].append(ctx.name)
+                
+        return context
+        
+    def _handle_envelope_from_llm(self, session: Session, suggested_name: str, envelope_type: str, keywords: List[str]) -> Optional[Envelope]:
+        """Handle envelope creation or selection based on LLM suggestion"""
+        # Clean and improve the suggested name
+        cleaned_name = self._generate_meaningful_envelope_name(suggested_name, keywords)
+        
+        # First try exact name match
+        envelope = session.query(Envelope).filter(
+            Envelope.name.ilike(cleaned_name)
+        ).first()
+        
+        if not envelope:
+            # Try matching by keywords and type
+            keyword_matches = (
+                session.query(Envelope)
+                .filter(
+                    Envelope.is_active == True,
+                    Envelope.envelope_type == envelope_type
+                )
+                .all()
+            )
+            
+            # Score each envelope based on keyword matches
+            best_match = None
+            best_score = 0
+            lower_keywords = set(k.lower() for k in keywords)
+            
+            for env in keyword_matches:
+                env_keywords = set(k.word.lower() for k in env.keywords)
+                common_keywords = len(lower_keywords.intersection(env_keywords))
+                
+                # Calculate similarity score
+                if common_keywords > 0:
+                    score = common_keywords / len(lower_keywords)
+                    if score > 0.5 and score > best_score:  # At least 50% keyword match
+                        best_score = score
+                        best_match = env
+            
+            envelope = best_match
+            
+            if not envelope:
+                # Create new envelope only if no good match found
+                envelope = Envelope(
+                    name=cleaned_name,
+                    envelope_type=envelope_type,  # Use the type provided by LLM
+                    description=f"Auto-created envelope for: {cleaned_name}"
+                )
+                session.add(envelope)
+                session.flush()
+        
+        # Update keywords for the envelope
+        self._add_keywords_to_envelope(session, envelope, keywords)
+        
+        return envelope
+        
+    def _generate_meaningful_envelope_name(self, suggested_name: str, keywords: List[str]) -> str:
+        """Generate a meaningful envelope name based on context and keywords"""
+        if not suggested_name or suggested_name.lower() in ['new', 'general', 'new_1']:
+            # Try to generate name from keywords
+            relevant_keywords = [k for k in keywords if len(k) > 3 and k.lower() not in ['idea', 'task', 'note', 'new']]
+            
+            if relevant_keywords:
+                # Use most relevant keywords to form name
+                if 'project' in [k.lower() for k in relevant_keywords]:
+                    prefix = 'Project'
+                elif any(k.lower() in ['company', 'business', 'org'] for k in relevant_keywords):
+                    prefix = 'Company'
+                elif any(k.lower() in ['design', 'logo', 'brand'] for k in relevant_keywords):
+                    prefix = 'Design'
+                else:
+                    prefix = relevant_keywords[0].title()
+                
+                # Get additional context word if available
+                context_word = next((k for k in relevant_keywords[1:] if k.lower() != prefix.lower()), '')
+                
+                if context_word:
+                    return f"{prefix} - {context_word.title()}"
+                return prefix
+                
+            return "General"  # Fallback if no meaningful keywords
+            
+        return suggested_name.title()  # Use suggested name if it's meaningful
+        
+    def _determine_envelope_type(self, keywords: List[str]) -> str:
+        """Determine envelope type based on keywords"""
+        from ..models.schemas import EnvelopeType
+        
+        # Map keyword categories to valid EnvelopeType enum values
+        keyword_types = {
+            EnvelopeType.PROJECT.value: [
+                'project', 'development', 'implementation', 
+                'proposal', 'meeting', 'review', 'sprint'
+            ],
+            EnvelopeType.COMPANY.value: [
+                'company', 'business', 'client', 'strategy',
+                'corporate', 'vendor', 'partner'
+            ],
+            EnvelopeType.PERSON.value: [
+                'personal', 'private', 'individual',
+                'team member', 'employee'
+            ],
+            EnvelopeType.THEME.value: [
+                'design', 'marketing', 'development', 'research',
+                'brand', 'sales', 'finance', 'operations'
+            ]
+        }
+        
+        lower_keywords = [k.lower() for k in keywords]
+        
+        # Check keywords against each category
+        for env_type, type_keywords in keyword_types.items():
+            if any(k in lower_keywords for k in type_keywords):
+                return env_type
+                
+        return EnvelopeType.GENERAL.value  # Default to "general" type
+        
     def _handle_envelope(self, session: Session, envelope_match, entities) -> Optional[Envelope]:
         """Handle envelope creation or selection"""
         
@@ -326,8 +568,13 @@ class IngestionAgent:
     ) -> Card:
         """Create a card from NLP results"""
         
-        # Extract the first date as due date
-        due_date = entities.dates[0] if entities.dates else None
+        # Extract the first date as due date and ensure it's in YYYY-MM-DD format
+        due_date = None
+        if entities.dates and len(entities.dates) > 0:
+            due_date = entities.dates[0]
+            # If time is not specified, set to end of day
+            if due_date and due_date.hour == 0 and due_date.minute == 0:
+                due_date = due_date.replace(hour=23, minute=59)
         
         # Extract assignee (first person mentioned)
         assignee = entities.people[0] if entities.people else None
@@ -356,6 +603,15 @@ class IngestionAgent:
         }
         card.set_additional_entities(additional_entities)
         
+        # First, update the envelope's card count if needed
+        if envelope:
+            current_count = session.query(func.count(Card.id)).filter(Card.envelope_id == envelope.id).scalar()
+            session.execute(
+                'UPDATE envelopes SET card_count = :count WHERE id = :id',
+                {'count': current_count + 1, 'id': envelope.id}
+            )
+        
+        # Now add the card and its keywords
         session.add(card)
         session.flush()  # Get the ID
         
@@ -369,11 +625,10 @@ class IngestionAgent:
             
             if keyword not in card.keywords:
                 card.keywords.append(keyword)
-                keyword.frequency += 1
-        
-        # Update envelope card count
-        if envelope:
-            envelope.card_count = session.query(func.count(Card.id)).filter(Card.envelope_id == envelope.id).scalar()
+                session.execute(
+                    'UPDATE keywords SET frequency = frequency + 1 WHERE id = :id',
+                    {'id': keyword.id}
+                )
         
         return card
     
@@ -412,6 +667,24 @@ class IngestionAgent:
             if len(keyword) > 3:  # Only significant keywords
                 self._update_or_create_context(session, "theme", keyword, envelope)
     
+    def _update_context_from_llm(self, session: Session, new_context: Dict[str, List[str]], envelope: Optional[Envelope]):
+        """Update user context based on LLM suggestions"""
+        
+        # Map context types from LLM to database types
+        type_mapping = {
+            "projects": "project",
+            "people": "person",
+            "companies": "company",
+            "themes": "theme"
+        }
+        
+        # Process each context type
+        for llm_type, items in new_context.items():
+            if llm_type in type_mapping and items:
+                db_type = type_mapping[llm_type]
+                for item in items:
+                    self._update_or_create_context(session, db_type, item, envelope)
+                    
     def _update_or_create_context(
         self, 
         session: Session, 

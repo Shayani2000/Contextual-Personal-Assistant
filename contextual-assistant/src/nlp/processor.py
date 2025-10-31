@@ -125,15 +125,50 @@ class EntityExtractor:
     def _parse_date(self, date_text: str, context: str) -> Optional[datetime]:
         """Parse date using dateparser with context"""
         try:
+            from datetime import datetime, timedelta
+            now = datetime.now()
+
+            # Check for relative time patterns first
+            relative_match = re.search(r'in\s+(?:a|one|\d+)\s+(day|days|week|weeks|month|months)', date_text, re.IGNORECASE)
+            if relative_match:
+                # Extract number and unit
+                number_match = re.search(r'(?:a|one|\d+)', date_text, re.IGNORECASE)
+                number = 1 if number_match.group().lower() in ['a', 'one'] else int(number_match.group())
+                unit = relative_match.group(1).lower()
+                
+                # Calculate delta
+                if unit.startswith('day'):
+                    delta = timedelta(days=number)
+                elif unit.startswith('week'):
+                    delta = timedelta(weeks=number)
+                elif unit.startswith('month'):
+                    # Approximate months as 30 days
+                    delta = timedelta(days=number * 30)
+                
+                return now + delta
+
+            # Check for 'before/by/until' patterns
+            before_match = re.search(r'(before|by|until|till)\s+(.+)', date_text, re.IGNORECASE)
+            if before_match:
+                date_part = before_match.group(2)
+            else:
+                date_part = date_text
+
             # Use dateparser for flexible date parsing
             parsed = dateparser.parse(
-                date_text,
+                date_part,
                 settings={
                     'PREFER_DAY_OF_MONTH': 'first',
                     'PREFER_DATES_FROM': 'future',
-                    'RETURN_AS_TIMEZONE_AWARE': False
+                    'RETURN_AS_TIMEZONE_AWARE': False,
+                    'RELATIVE_BASE': now
                 }
             )
+            
+            # If we found a date and it was a 'before' type date, set time to end of day
+            if parsed and before_match:
+                parsed = parsed.replace(hour=23, minute=59, second=59)
+            
             return parsed
         except Exception as e:
             logger.debug(f"Could not parse date '{date_text}': {e}")
@@ -150,6 +185,11 @@ class EntityExtractor:
             r'\b(next|this)\s+(week|month|year)\b',
             r'\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b',
             r'\b(january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}\b',
+            r'\b(before|by|until|till)\s+(january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2}(st|nd|rd|th)?\b',
+            r'\b(before|by|until|till)\s+\d{1,2}(st|nd|rd|th)?\s+(january|february|march|april|may|june|july|august|september|october|november|december)\b',
+            r'\bin\s+(\d+)\s+(day|days|week|weeks|month|months)\b',
+            r'\bafter\s+(\d+)\s+(day|days|week|weeks|month|months)\b',
+            r'\b(a|one)\s+(day|week|month)\b'
         ]
         
         for pattern in date_patterns:
@@ -207,9 +247,14 @@ class CardClassifier:
             r'\b(design|color|style|theme|approach)\b'
         ]
     
-    def classify(self, text: str, entities: EntityExtractionResult) -> ClassificationResult:
+    def classify(self, text: str, entities: EntityExtractionResult, llm=None) -> ClassificationResult:
         """
-        Classify text into card type
+        Classify text into card type using pattern matching and optionally LLM
+        
+        Args:
+            text: Text to classify
+            entities: Extracted entities
+            llm: Optional LLMManager instance for enhanced classification
         """
         text_lower = text.lower()
         

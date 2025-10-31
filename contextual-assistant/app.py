@@ -2,6 +2,9 @@
 Streamlit Web Interface for the Contextual Personal Assistant
 """
 
+from dotenv import load_dotenv
+load_dotenv()  # Load environment variables from .env file
+
 import streamlit as st
 import pandas as pd
 import plotly.express as px
@@ -25,7 +28,7 @@ try:
     from src.agents.thinking_agent import ThinkingAgent
     from src.utils.context_manager import ContextManager
     from src.storage.database import DatabaseManager, Card, Envelope, UserContext, ThinkingInsight
-    from src.models.schemas import CardType, Priority, Status
+    from src.models.schemas import CardType, Status
 except ImportError as e:
     st.error(f"Import error: {e}")
     st.error("Make sure you're running from the project root directory")
@@ -142,14 +145,12 @@ def process_notes_page():
                         card_data = {
                             "Type": card.card_type.value.title(),
                             "Description": card.description,
-                            "Priority": card.priority.value.title(),
                             "Status": card.status.value.replace('_', ' ').title()
                         }
                         
-                        if card.assignee:
-                            card_data["Assignee"] = card.assignee.title()
-                        if card.due_date:
-                            card_data["Due Date"] = card.due_date.strftime('%Y-%m-%d %H:%M')
+                        # Always show assignee and due date
+                        card_data["Assignee"] = card.assignee.title() if card.assignee else "Not assigned"
+                        card_data["Due Date"] = card.due_date.strftime('%Y-%m-%d') if card.due_date else "No due date"
                         if card.location:
                             card_data["Location"] = card.location
                         if card.keywords:
@@ -241,14 +242,10 @@ def view_cards_page():
         )
     
     with col3:
-        priority_filter = st.selectbox(
-            "Priority",
-            ["All", "Low", "Medium", "High", "Urgent"],
-            key="priority_filter"
-        )
+        limit = st.number_input("Limit", min_value=5, max_value=100, value=20)
     
     with col4:
-        limit = st.number_input("Limit", min_value=5, max_value=100, value=20)
+        st.write("")  # Empty space for layout balance
     
     # Get cards from database
     session = get_database_session()
@@ -263,9 +260,6 @@ def view_cards_page():
             status_value = status_filter.lower().replace(' ', '_')
             query = query.filter(Card.status == status_value)
         
-        if priority_filter != "All":
-            query = query.filter(Card.priority == priority_filter.lower())
-        
         cards = query.order_by(Card.created_at.desc()).limit(limit).all()
         
         if cards:
@@ -277,7 +271,6 @@ def view_cards_page():
                     "Type": card.card_type.title(),
                     "Description": card.description,
                     "Status": card.status.replace('_', ' ').title(),
-                    "Priority": card.priority.title(),
                     "Assignee": card.assignee.title() if card.assignee else "-",
                     "Due Date": card.due_date.strftime('%Y-%m-%d') if card.due_date else "-",
                     "Created": card.created_at.strftime('%Y-%m-%d %H:%M'),
@@ -308,7 +301,6 @@ def view_cards_page():
                         "content": selected_card.content,
                         "description": selected_card.description,
                         "card_type": selected_card.card_type,
-                        "priority": selected_card.priority,
                         "status": selected_card.status,
                         "assignee": selected_card.assignee,
                         "due_date": selected_card.due_date.isoformat() if selected_card.due_date else None,
@@ -628,8 +620,7 @@ def analytics_page():
                     timeline_data.append({
                         "Date": card.created_at.strftime('%Y-%m-%d %H:%M'),
                         "Type": card.card_type.title(),
-                        "Description": card.description[:50] + "..." if len(card.description) > 50 else card.description,
-                        "Priority": card.priority.title()
+                        "Description": card.description[:50] + "..." if len(card.description) > 50 else card.description
                     })
                 
                 df = pd.DataFrame(timeline_data)

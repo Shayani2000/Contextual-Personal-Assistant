@@ -33,7 +33,7 @@ This project fulfills all requirements of the ML Engineer assignment:
 **NLP Models:**
 - **spaCy**: Fast, reliable NER - perfect for entity extraction
 - **Sentence Transformers**: Semantic similarity for envelope matching
-- **Optional OpenAI**: Enhanced classification when API key provided
+- **Optional Deepseek Chat**: Enhanced classification via OpenRouter when API key provided
 - **Cost-effective**: Primarily local models, API optional
 
 **Storage: SQLite**
@@ -83,8 +83,8 @@ mkdir data
 ### Configuration
 Optional `.env` file for advanced features:
 ```env
-# Optional: OpenAI API for enhanced processing
-OPENAI_API_KEY=your_api_key_here
+# OpenRouter API key for Deepseek model access
+OPENAI_API_KEY=your_openrouter_api_key_here  # OpenRouter uses the same format as OpenAI
 
 # Database path (defaults to ./data/assistant.db)
 DATABASE_PATH=./data/assistant.db

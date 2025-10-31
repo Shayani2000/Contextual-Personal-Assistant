@@ -1,13 +1,14 @@
 """
-Thinking Agent for proactive analysis and intelligent suggestions
+Thinking Agent for proactive analysis and intelligent suggestions using LLM
 """
 
-from typing import List, Dict, Any, Optional, Tuple, Set
+import os
+import re
+from typing import List, Dict, Any, Optional
 from datetime import datetime, timedelta
 from sqlalchemy.orm import Session
-from sqlalchemy import func, desc, and_, or_
+from sqlalchemy import desc, or_, exists
 import logging
-from collections import defaultdict, Counter
 from dataclasses import dataclass
 import json
 
@@ -19,6 +20,7 @@ from ..models.schemas import (
     ThinkingInsightCreate, ThinkingInsightResponse, 
     InsightType, CardType, Status
 )
+from ..utils.llm_manager import LLMManager, LLMConfig
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -37,47 +39,88 @@ class ThinkingAgent:
     Proactive agent that analyzes Cards and Envelopes to generate insights and suggestions
     """
     
-    def __init__(self, database_url: str = None, config: AnalysisConfig = None):
+    def __init__(self, database_url: str = None, config: AnalysisConfig = None, api_key: str = None):
         self.db_manager = DatabaseManager(database_url or "sqlite:///./data/assistant.db")
         self.config = config or AnalysisConfig()
+        
+        # Get API key from environment if not provided
+        if not api_key:
+            api_key = os.getenv("OPENROUTER_API_KEY")
+            if not api_key:
+                raise ValueError("API key is required for LLM functionality")
+        
+        # Initialize LLM with API key
+        llm_config = LLMConfig(api_key=api_key)
+        self.llm = LLMManager(llm_config)
     
     def run_analysis(self) -> Dict[str, Any]:
         """
-        Run complete analysis and generate insights
+        Run complete analysis and generate insights with improved error handling
         """
         logger.info("Starting thinking agent analysis...")
         start_time = datetime.now()
         
         session = self.db_manager.get_session()
         try:
+            # Initialize default results
             analysis_results = {
                 "timestamp": start_time.isoformat(),
+                "status": "success",
                 "insights_generated": 0,
                 "analysis_duration_ms": 0,
+                "error": None,
                 "categories": {
-                    "next_steps": 0,
-                    "recommendations": 0,
-                    "conflicts": 0,
-                    "optimizations": 0
+                    "next_step": 0,
+                    "recommendation": 0,
+                    "conflict": 0,
+                    "optimization": 0
                 }
             }
             
             # Clear old insights that have expired
-            self._cleanup_expired_insights(session)
+            try:
+                self._cleanup_expired_insights(session)
+            except Exception as e:
+                logger.error(f"Error cleaning up expired insights: {e}")
             
-            # Generate different types of insights
-            next_step_insights = self._generate_next_step_insights(session)
-            recommendation_insights = self._generate_recommendation_insights(session)
-            conflict_insights = self._generate_conflict_insights(session)
-            optimization_insights = self._generate_optimization_insights(session)
+            # Generate insights with error handling
+            insights_by_type = {
+                "next_step": [],
+                "recommendation": [],
+                "conflict": [],
+                "optimization": []
+            }
+            
+            try:
+                insights_by_type["next_steps"] = self._generate_next_step_insights(session)
+            except Exception as e:
+                logger.error(f"Error generating next step insights: {e}")
+                analysis_results["error"] = f"Next step analysis failed: {str(e)}"
+            
+            try:
+                insights_by_type["recommendations"] = self._generate_recommendation_insights(session)
+            except Exception as e:
+                logger.error(f"Error generating recommendations: {e}")
+                analysis_results["error"] = f"Recommendation analysis failed: {str(e)}"
+            
+            try:
+                insights_by_type["conflicts"] = self._generate_conflict_insights(session)
+            except Exception as e:
+                logger.error(f"Error generating conflict insights: {e}")
+                analysis_results["error"] = f"Conflict analysis failed: {str(e)}"
+            
+            try:
+                insights_by_type["optimizations"] = self._generate_optimization_insights(session)
+            except Exception as e:
+                logger.error(f"Error generating optimization insights: {e}")
+                analysis_results["error"] = f"Optimization analysis failed: {str(e)}"
             
             # Combine all insights
-            all_insights = (
-                next_step_insights + 
-                recommendation_insights + 
-                conflict_insights + 
-                optimization_insights
-            )
+            all_insights = []
+            for insight_type, insights in insights_by_type.items():
+                if insights:
+                    all_insights.extend(insights)
+                    analysis_results["categories"][insight_type] = len(insights)
             
             # Limit total insights and prioritize by confidence
             all_insights.sort(key=lambda x: x.confidence_score, reverse=True)
@@ -110,19 +153,44 @@ class ThinkingAgent:
                 (datetime.now() - start_time).total_seconds() * 1000
             )
             
-            logger.info(f"Generated {len(limited_insights)} insights in {analysis_results['analysis_duration_ms']}ms")
+            if not limited_insights:
+                if not analysis_results.get("error"):
+                    analysis_results["error"] = "No insights generated"
+                analysis_results["status"] = "warning"
+            elif analysis_results.get("error"):
+                analysis_results["status"] = "partial_success"
+            
+            logger.info(
+                f"Generated {len(limited_insights)} insights in {analysis_results['analysis_duration_ms']}ms "
+                f"(Status: {analysis_results['status']})"
+            )
             return analysis_results
             
         except Exception as e:
             session.rollback()
-            logger.error(f"Error in thinking agent analysis: {e}")
-            raise
+            error_msg = f"Error in thinking agent analysis: {str(e)}"
+            logger.error(error_msg)
+            return {
+                "timestamp": start_time.isoformat(),
+                "status": "error",
+                "insights_generated": 0,
+                "analysis_duration_ms": int(
+                    (datetime.now() - start_time).total_seconds() * 1000
+                ),
+                "error": error_msg,
+                "categories": {
+                    "next_steps": 0,
+                    "recommendations": 0,
+                    "conflicts": 0,
+                    "optimizations": 0
+                }
+            }
         finally:
             session.close()
     
-    def get_active_insights(self, limit: int = 10) -> List[ThinkingInsightResponse]:
+    def get_active_insights(self, limit: int = 10) -> Dict[str, Any]:
         """
-        Get currently active insights
+        Get currently active insights with status information
         """
         session = self.db_manager.get_session()
         try:
@@ -138,8 +206,69 @@ class ThinkingAgent:
                 desc(ThinkingInsight.created_at)
             ).limit(limit).all()
             
-            return [self._convert_insight_to_response(insight) for insight in insights]
+            # Convert insights to response format
+            insight_responses = []
+            for insight in insights:
+                try:
+                    response = ThinkingInsightResponse(
+                        id=insight.id,
+                        insight_type=InsightType(insight.insight_type),
+                        title=insight.title,
+                        description=insight.description,
+                        confidence_score=insight.confidence_score,
+                        related_card_ids=insight.get_related_card_ids(),
+                        related_envelope_ids=insight.get_related_envelope_ids(),
+                        is_actionable=insight.is_actionable,
+                        suggested_action=insight.suggested_action,
+                        is_dismissed=insight.is_dismissed,
+                        is_acted_upon=insight.is_acted_upon,
+                        created_at=insight.created_at,
+                        expires_at=insight.expires_at
+                    ).dict()
+                    insight_responses.append(response)
+                except Exception as e:
+                    logger.error(f"Error converting insight to response: {e}")
+                    continue
             
+            # Get counts for different insight states
+            total_count = session.query(ThinkingInsight).count()
+            active_count = len(insight_responses)
+            
+            dismissed_count = session.query(ThinkingInsight).filter(
+                ThinkingInsight.is_dismissed == True
+            ).count()
+            
+            acted_upon_count = session.query(ThinkingInsight).filter(
+                ThinkingInsight.is_acted_upon == True
+            ).count()
+            
+            # Prepare response with status information
+            return {
+                "status": "success",
+                "insights": insight_responses,
+                "metadata": {
+                    "total_insights": total_count,
+                    "active_insights": active_count,
+                    "dismissed_insights": dismissed_count,
+                    "acted_upon_insights": acted_upon_count,
+                    "retrieval_time": datetime.utcnow().isoformat()
+                }
+            }
+            
+        except Exception as e:
+            logger.error(f"Error retrieving active insights: {e}")
+            return {
+                "status": "error",
+                "error": str(e),
+                "insights": [],
+                "metadata": {
+                    "total_insights": 0,
+                    "active_insights": 0,
+                    "dismissed_insights": 0,
+                    "acted_upon_insights": 0,
+                    "retrieval_time": datetime.utcnow().isoformat()
+                }
+            }
         finally:
             session.close()
     
@@ -184,351 +313,589 @@ class ThinkingAgent:
     
     def _generate_next_step_insights(self, session: Session) -> List[ThinkingInsightCreate]:
         """
-        Generate next step suggestions based on completed tasks and patterns
+        Generate next step suggestions using LLM analysis
         """
         insights = []
         
-        # Find recently completed tasks
-        recent_threshold = datetime.utcnow() - timedelta(days=7)
-        completed_tasks = session.query(Card).filter(
-            Card.card_type == CardType.TASK.value,
-            Card.status == Status.COMPLETED.value,
-            Card.updated_at >= recent_threshold
+        # Get all tasks with their status and relationships
+        tasks = session.query(Card).filter(
+            Card.card_type == CardType.TASK.value
         ).all()
         
-        for completed_task in completed_tasks:
-            # Look for related pending tasks in the same envelope
-            if completed_task.envelope_id:
-                related_pending = session.query(Card).filter(
-                    Card.envelope_id == completed_task.envelope_id,
-                    Card.status == Status.PENDING.value,
-                    Card.id != completed_task.id
-                ).order_by(Card.created_at).first()
+        # Prepare context for LLM
+        task_context = [{
+            "id": task.id,
+            "description": task.description,
+            "status": task.status,
+            "envelope_id": task.envelope_id,
+            "assignee": task.assignee,
+            "due_date": task.due_date.isoformat() if task.due_date else None,
+            "created_at": task.created_at.isoformat(),
+            "updated_at": task.updated_at.isoformat()
+        } for task in tasks]
+        
+        # Ask LLM to analyze task relationships and suggest next steps
+        prompt = f"""You are a task analysis AI. Analyze the given tasks and generate next step insights.
+
+Here are the tasks to analyze:
+{json.dumps(task_context, indent=2)}
+
+INSTRUCTION:
+1. Analyze task dependencies and priorities
+2. Identify tasks needing immediate attention
+3. Find related tasks that should be worked on together
+4. Consider deadlines and assignees
+
+RESPONSE FORMAT:
+Return a valid JSON object with this EXACT structure:
+{{
+  "insights": [
+    {{
+      "title": "Brief title here",
+      "description": "Detailed description here",
+      "confidence": 0.8,
+      "related_task_ids": [1, 2],
+      "is_actionable": true,
+      "suggested_action": "Action description here"
+    }}
+  ]
+}}
+
+REQUIREMENTS:
+- 'confidence' must be a number between 0 and 1
+- 'related_task_ids' must be an array of integers
+- 'is_actionable' must be true or false
+- Return ONLY the JSON object, no other text
+- Must be valid JSON that can be parsed
+- Do not use any line breaks in string values
+"""
+        
+        try:
+            llm_response = self.llm.generate_response(prompt)
+            if not llm_response:
+                raise ValueError("No response from LLM")
                 
-                if related_pending:
-                    insight = ThinkingInsightCreate(
-                        insight_type=InsightType.NEXT_STEP,
-                        title=f"Next step after completing '{completed_task.description[:30]}...'",
-                        description=f"You completed '{completed_task.description}'. Consider working on '{related_pending.description}' next, as they're both in the same project/area.",
-                        confidence_score=0.8,
-                        related_card_ids=[completed_task.id, related_pending.id],
-                        related_envelope_ids=[completed_task.envelope_id],
-                        is_actionable=True,
-                    suggested_action=f"Start working on: {related_pending.description}",
+            # Clean and parse the response
+            llm_response = llm_response.strip()
+            if '```' in llm_response:
+                llm_response = llm_response.split('```')[1] if llm_response.count('```') >= 2 else llm_response.replace('```', '')
+            if llm_response.startswith('json'):
+                llm_response = llm_response[4:].lstrip()
+                
+            analysis = json.loads(llm_response)
+            
+            for insight_data in analysis.get("insights", []):
+                insight = ThinkingInsightCreate(
+                    insight_type=InsightType.NEXT_STEP,
+                    title=insight_data["title"],
+                    description=insight_data["description"],
+                    confidence_score=insight_data["confidence"],
+                    related_card_ids=insight_data["related_task_ids"],
+                    related_envelope_ids=[],  # Will be filled from related tasks
+                    is_actionable=insight_data["is_actionable"],
+                    suggested_action=insight_data["suggested_action"],
                     expires_at=datetime.utcnow() + timedelta(days=7)
-                    )
-                    insights.append(insight)
+                )
+                insights.append(insight)
         
-        # Find tasks with approaching deadlines that need preparation
-        upcoming_threshold = datetime.utcnow() + timedelta(days=3)
-        upcoming_tasks = session.query(Card).filter(
-            Card.card_type == CardType.TASK.value,
-            Card.status == Status.PENDING.value,
-            Card.due_date.isnot(None),
-            Card.due_date <= upcoming_threshold,
-            Card.due_date > datetime.utcnow()
-        ).all()
-        
-        for task in upcoming_tasks:
-            days_until_due = (task.due_date - datetime.utcnow()).days
-            insight = ThinkingInsightCreate(
-                insight_type=InsightType.NEXT_STEP,
-                title=f"Upcoming deadline: {task.description[:30]}...",
-                description=f"Task '{task.description}' is due in {days_until_due} days. Consider prioritizing this task.",
-                confidence_score=0.9,
-                related_card_ids=[task.id],
-                related_envelope_ids=[task.envelope_id] if task.envelope_id else [],
-                is_actionable=True,
-                suggested_action=f"Prioritize: {task.description}",
-                expires_at=task.due_date
-            )
-            insights.append(insight)
+        except Exception as e:
+            logger.error(f"Error generating next step insights with LLM: {e}")
         
         return insights[:5]  # Limit next step insights
     
     def _generate_recommendation_insights(self, session: Session) -> List[ThinkingInsightCreate]:
         """
-        Generate recommendations based on patterns and optimization opportunities
+        Generate recommendations using LLM analysis
         """
         insights = []
         
-        # Find unrelated ideas that could be grouped together
-        ideas_by_keywords = self._group_ideas_by_similarity(session)
+        # Get all cards and envelopes for analysis
+        cards = session.query(Card).all()
+        envelopes = session.query(Envelope).filter(Envelope.is_active == True).all()
         
-        for keyword_group, ideas in ideas_by_keywords.items():
-            if len(ideas) >= 3:  # At least 3 related ideas
-                insight = ThinkingInsightCreate(
-                    insight_type=InsightType.RECOMMENDATION,
-                    title=f"Group related ideas about '{keyword_group}'",
-                    description=f"You have {len(ideas)} ideas related to '{keyword_group}'. Consider creating a dedicated project or envelope for this theme.",
-                    confidence_score=0.7,
-                    related_card_ids=[idea.id for idea in ideas],
-                    related_envelope_ids=[],
-                    is_actionable=True,
-                    suggested_action=f"Create a new envelope for '{keyword_group}' theme",
-                    expires_at=datetime.utcnow() + timedelta(days=14)
-                )
-                insights.append(insight)
+        # Prepare context for LLM
+        analysis_context = {
+            "cards": [{
+                "id": card.id,
+                "type": card.card_type,
+                "description": card.description,
+                "status": card.status,
+                "envelope_id": card.envelope_id,
+                "assignee": card.assignee,
+                "keywords": [kw.word for kw in card.keywords],
+                "created_at": card.created_at.isoformat()
+            } for card in cards],
+            
+            "envelopes": [{
+                "id": env.id,
+                "name": env.name,
+                "card_count": env.card_count,
+                "created_at": env.created_at.isoformat()
+            } for env in envelopes]
+        }
         
-        # Find people with multiple pending tasks
-        people_task_counts = self._analyze_assignee_workload(session)
+        # Ask LLM to analyze patterns and suggest recommendations
+        prompt = f"""You are a workspace optimization AI. Below is the workspace data to analyze.
+
+DATA TO ANALYZE:
+{json.dumps(analysis_context, indent=2)}
+
+TASK:
+Analyze the data and generate recommendations by looking for:
+1. Items that could be grouped together
+2. Workload distribution patterns
+3. Organization improvements
+4. Emerging themes and topics
+5. Resource allocation optimizations
+
+CRITICAL RESPONSE RULES:
+1. Respond with ONLY a valid JSON object - NO other text or explanation
+2. JSON must have this EXACT structure:
+{{
+  "recommendations": [
+    {{
+      "title": "Brief title",
+      "description": "Description text - NO line breaks",
+      "confidence": 0.8,
+      "related_card_ids": [1, 2],
+      "related_envelope_ids": [1],
+      "is_actionable": true,
+      "suggested_action": "Action description - NO line breaks"
+    }}
+  ]
+}}
+
+FORMAT REQUIREMENTS:
+1. ONLY respond with the JSON - no markdown, no extra text
+2. NO trailing commas in JSON
+3. ALL strings must use double quotes
+4. confidence must be a number between 0.0 and 1.0 (not a string)
+5. related_card_ids and related_envelope_ids must be arrays of integers
+6. is_actionable must be true or false (not strings)
+7. NO line breaks in text fields
+8. NO special characters or escape sequences"""
         
-        for person, task_count in people_task_counts.items():
-            if task_count >= 4:  # Person has many pending tasks
-                insight = ThinkingInsightCreate(
-                    insight_type=InsightType.RECOMMENDATION,
-                    title=f"High workload for {person.title()}",
-                    description=f"{person.title()} has {task_count} pending tasks. Consider redistributing workload or setting priorities.",
-                    confidence_score=0.8,
-                    related_card_ids=[],
-                    related_envelope_ids=[],
-                    is_actionable=True,
-                    suggested_action=f"Review and prioritize tasks for {person.title()}",
-                    expires_at=datetime.utcnow() + timedelta(days=7)
-                )
-                insights.append(insight)
-        
-        # Find envelopes with too many cards
-        overcrowded_envelopes = self._find_overcrowded_envelopes(session)
-        
-        for envelope in overcrowded_envelopes:
-            insight = ThinkingInsightCreate(
-                insight_type=InsightType.RECOMMENDATION,
-                title=f"Consider splitting '{envelope.name}' envelope",
-                description=f"The '{envelope.name}' envelope has {envelope.card_count} cards. Consider breaking it into smaller, more focused envelopes.",
-                confidence_score=0.6,
-                related_card_ids=[],
-                related_envelope_ids=[envelope.id],
-                is_actionable=True,
-                suggested_action=f"Review and split '{envelope.name}' envelope",
-                expires_at=datetime.utcnow() + timedelta(days=30)
-            )
-            insights.append(insight)
+        try:
+            # Get LLM response and do initial validation
+            llm_response = self.llm.generate_response(prompt)
+            if not llm_response:
+                raise ValueError("No response from LLM")
+
+            # Log raw response for debugging
+            logger.debug(f"Raw LLM response:\n{llm_response}")
+
+            try:
+                # Basic cleanup of common issues before JSON parsing
+                cleaned = llm_response.strip()
+                if cleaned.startswith('```') and cleaned.endswith('```'):
+                    cleaned = cleaned[3:-3].strip()
+                if cleaned.lower().startswith('json'):
+                    cleaned = cleaned[4:].strip()
+                
+                # Verify we have a JSON object
+                if not cleaned.startswith('{'):
+                    logger.error(f"Response does not start with '{{': {cleaned[:100]}")
+                    raise ValueError("Response is not a JSON object")
+
+                # Try parsing the cleaned response
+                try:
+                    parsed_response = json.loads(cleaned)
+                except json.JSONDecodeError as e:
+                    logger.error(f"JSON parse error: {str(e)}")
+                    logger.error(f"Problematic JSON: {cleaned}")
+                    raise
+
+                # Validate response structure
+                if not isinstance(parsed_response, dict):
+                    raise ValueError(f"Expected dict, got {type(parsed_response)}")
+
+                recommendations = parsed_response.get("recommendations")
+                if recommendations is None:
+                    raise ValueError("No 'recommendations' key in response")
+                if not isinstance(recommendations, list):
+                    raise ValueError(f"'recommendations' must be a list, got {type(recommendations)}")
+
+                # Process each recommendation
+                for i, rec_data in enumerate(recommendations):
+                    try:
+                        # Must be a dictionary
+                        if not isinstance(rec_data, dict):
+                            logger.warning(f"Recommendation {i} is not a dictionary, skipping")
+                            continue
+
+                        # Required fields validation
+                        required_fields = ["title", "description", "confidence", "related_card_ids"]
+                        missing_fields = [f for f in required_fields if f not in rec_data]
+                        if missing_fields:
+                            logger.warning(f"Recommendation {i} missing fields: {missing_fields}")
+                            continue
+
+                        # Type validation and conversion
+                        try:
+                            confidence = float(rec_data["confidence"])
+                            if not 0 <= confidence <= 1:
+                                logger.warning(f"Recommendation {i}: Invalid confidence {confidence}, using 0.5")
+                                confidence = 0.5
+                        except (TypeError, ValueError) as e:
+                            logger.warning(f"Recommendation {i}: Confidence error {str(e)}, using 0.5")
+                            confidence = 0.5
+
+                        # Validate and clean card IDs
+                        card_ids = rec_data.get("related_card_ids", [])
+                        if not isinstance(card_ids, list):
+                            logger.warning(f"Recommendation {i}: Invalid card_ids type")
+                            card_ids = []
+                        else:
+                            # Filter to ensure only integers
+                            card_ids = [int(id) for id in card_ids if str(id).isdigit()]
+
+                        # Validate and clean envelope IDs
+                        envelope_ids = rec_data.get("related_envelope_ids", [])
+                        if not isinstance(envelope_ids, list):
+                            logger.warning(f"Recommendation {i}: Invalid envelope_ids type")
+                            envelope_ids = []
+                        else:
+                            # Filter to ensure only integers
+                            envelope_ids = [int(id) for id in envelope_ids if str(id).isdigit()]
+
+                        # Validate strings and ensure no line breaks
+                        title = str(rec_data["title"]).replace('\n', ' ').strip()
+                        description = str(rec_data["description"]).replace('\n', ' ').strip()
+                        suggested_action = str(rec_data.get("suggested_action", "")).replace('\n', ' ').strip()
+
+                        # Create insight with cleaned and validated data
+                        insight = ThinkingInsightCreate(
+                            insight_type=InsightType.RECOMMENDATION,
+                            title=title[:200],  # Enforce max length
+                            description=description,
+                            confidence_score=confidence,
+                            related_card_ids=card_ids,
+                            related_envelope_ids=envelope_ids,
+                            is_actionable=bool(rec_data.get("is_actionable", True)),
+                            suggested_action=suggested_action,
+                            expires_at=datetime.utcnow() + timedelta(days=14)
+                        )
+                        insights.append(insight)
+                        logger.debug(f"Successfully created recommendation {i}")
+
+                    except Exception as e:
+                        logger.warning(f"Error processing recommendation {i}: {str(e)}")
+                        continue
+
+            except Exception as e:
+                logger.error(f"Error processing recommendations: {str(e)}")
+                logger.error(f"Raw response: {llm_response[:500]}")  # Log first 500 chars
+                if insights:  # Return any valid insights we managed to create
+                    return insights
+                raise  # Only raise if we couldn't create any insights
+                
+        except Exception as e:
+            logger.error(f"Error generating recommendations with LLM: {e}")
         
         return insights[:5]  # Limit recommendation insights
     
     def _generate_conflict_insights(self, session: Session) -> List[ThinkingInsightCreate]:
         """
-        Generate insights about conflicts and overlaps
+        Generate insights about conflicts and overlaps using LLM analysis
         """
         insights = []
         
-        # Find scheduling conflicts (same person, same day)
-        conflicts = self._find_scheduling_conflicts(session)
+        # Get all active tasks
+        tasks = session.query(Card).filter(
+            Card.card_type == CardType.TASK.value,
+            Card.status.in_([Status.PENDING.value, Status.IN_PROGRESS.value])
+        ).all()
         
-        for conflict_group in conflicts:
-            tasks = conflict_group["tasks"]
-            date = conflict_group["date"]
-            person = conflict_group["person"]
+        # Prepare task data for LLM analysis
+        task_data = [{
+            "id": task.id,
+            "description": task.description,
+            "assignee": task.assignee,
+            "due_date": task.due_date.isoformat() if task.due_date else None,
+            "envelope_id": task.envelope_id,
+            "keywords": [kw.word for kw in task.keywords],
+            "status": task.status
+        } for task in tasks]
+        
+        # Ask LLM to analyze for conflicts and overlaps
+        prompt = f"""You are a conflict detection AI. Analyze the tasks for potential conflicts and overlaps.
+
+Here are the tasks to analyze:
+{json.dumps(task_data, indent=2)}
+
+INSTRUCTION:
+Look for these types of conflicts:
+1. Scheduling conflicts (same person, same timeframe)
+2. Similar or duplicate tasks
+3. Resource allocation conflicts
+4. Priority conflicts
+5. Timeline overlaps
+
+RESPONSE FORMAT:
+Return a valid JSON object with this EXACT structure:
+{{
+  "conflicts": [
+    {{
+      "title": "Brief title here",
+      "description": "Detailed description here",
+      "confidence": 0.8,
+      "related_task_ids": [1, 2],
+      "severity": "high",
+      "suggested_action": "Action description here"
+    }}
+  ]
+}}
+
+REQUIREMENTS:
+- 'confidence' must be a number between 0 and 1
+- 'related_task_ids' must be an array of integers
+- 'severity' must be one of: "high", "medium", "low"
+- Return ONLY the JSON object, no other text
+- Must be valid JSON that can be parsed
+- Do not use any line breaks in string values
+"""
+        
+        try:
+            llm_response = self.llm.generate_response(prompt)
+            if not llm_response:
+                raise ValueError("No response from LLM")
             
-            insight = ThinkingInsightCreate(
-                insight_type=InsightType.CONFLICT,
-                title=f"Scheduling conflict for {person.title()}",
-                description=f"{person.title()} has {len(tasks)} tasks scheduled for {date.strftime('%Y-%m-%d')}. This may be too much for one day.",
-                confidence_score=0.9,
-                related_card_ids=[task.id for task in tasks],
-                related_envelope_ids=[],
-                is_actionable=True,
-                suggested_action=f"Reschedule or redistribute tasks for {person.title()} on {date.strftime('%Y-%m-%d')}",
-                expires_at=date
-            )
-            insights.append(insight)
-        
-        # Find duplicate or very similar tasks
-        duplicates = self._find_duplicate_tasks(session)
-        
-        for duplicate_group in duplicates:
-            if len(duplicate_group) >= 2:
-                insight = ThinkingInsightCreate(
-                    insight_type=InsightType.CONFLICT,
-                    title="Potential duplicate tasks found",
-                    description=f"Found {len(duplicate_group)} similar tasks: {', '.join([task.description[:20] + '...' for task in duplicate_group[:2]])}",
-                    confidence_score=0.7,
-                    related_card_ids=[task.id for task in duplicate_group],
-                    related_envelope_ids=[],
-                    is_actionable=True,
-                    suggested_action="Review and merge or clarify duplicate tasks",
-                    expires_at=datetime.utcnow() + timedelta(days=14)
-                )
-                insights.append(insight)
+            try:
+                # Clean and parse the response using common handler
+                parsed_response = self._clean_llm_response(llm_response)
+                if not isinstance(parsed_response, dict):
+                    raise ValueError("LLM response is not a dictionary")
+                
+                conflicts = parsed_response.get("conflicts", [])
+                if not isinstance(conflicts, list):
+                    raise ValueError("Conflicts is not a list")
+                
+                for conflict_data in conflicts:
+                    # Validate required fields
+                    required_fields = ["title", "description", "related_task_ids"]
+                    missing_fields = [field for field in required_fields if field not in conflict_data]
+                    if missing_fields:
+                        logger.warning(f"Skipping conflict insight due to missing fields: {missing_fields}")
+                        continue
+                    
+                    # Convert severity to confidence score with validation
+                    severity = str(conflict_data.get("severity", "medium")).lower()
+                    severity_scores = {"high": 0.9, "medium": 0.7, "low": 0.5}
+                    confidence = severity_scores.get(severity, 0.7)
+                    
+                    # Validate data types
+                    if not isinstance(conflict_data["related_task_ids"], list):
+                        logger.warning(f"Invalid related_task_ids type: {type(conflict_data['related_task_ids'])}")
+                        continue
+                    
+                    insight = ThinkingInsightCreate(
+                        insight_type=InsightType.CONFLICT,
+                        title=str(conflict_data["title"]),
+                        description=str(conflict_data["description"]),
+                        confidence_score=confidence,
+                        related_card_ids=conflict_data["related_task_ids"],
+                        related_envelope_ids=[],  # Will be filled from related tasks
+                        is_actionable=True,
+                        suggested_action=str(conflict_data.get("suggested_action", "")),
+                        expires_at=datetime.utcnow() + timedelta(days=7)
+                    )
+                    insights.append(insight)
+                    
+            except (ValueError, TypeError, KeyError) as e:
+                logger.error(f"Error processing conflict insight: {e}")
+                logger.debug(f"Raw LLM response: {llm_response}")
+                
+        except Exception as e:
+            logger.error(f"Error generating conflict insights with LLM: {e}")
         
         return insights[:3]  # Limit conflict insights
     
     def _generate_optimization_insights(self, session: Session) -> List[ThinkingInsightCreate]:
         """
-        Generate optimization suggestions
+        Generate optimization suggestions using LLM analysis
         """
         insights = []
         
-        # Find old pending tasks that might need attention
-        old_threshold = datetime.utcnow() - timedelta(days=14)
-        old_tasks = session.query(Card).filter(
-            Card.card_type == CardType.TASK.value,
-            Card.status == Status.PENDING.value,
-            Card.created_at < old_threshold
-        ).order_by(Card.created_at).limit(5).all()
+        # Get all cards and envelopes
+        cards = session.query(Card).all()
+        envelopes = session.query(Envelope).filter(Envelope.is_active == True).all()
         
-        if old_tasks:
-            insight = ThinkingInsightCreate(
-                insight_type=InsightType.OPTIMIZATION,
-                title=f"Review {len(old_tasks)} old pending tasks",
-                description=f"You have {len(old_tasks)} tasks that have been pending for more than 2 weeks. Consider reviewing their relevance or breaking them down.",
-                confidence_score=0.8,
-                related_card_ids=[task.id for task in old_tasks],
-                related_envelope_ids=[],
-                is_actionable=True,
-                suggested_action="Review old pending tasks and update or remove as needed",
-                expires_at=datetime.utcnow() + timedelta(days=7)
-            )
-            insights.append(insight)
+        # Prepare context for LLM
+        analysis_context = {
+            "cards": [{
+                "id": card.id,
+                "type": card.card_type,
+                "description": card.description,
+                "status": card.status,
+                "envelope_id": card.envelope_id,
+                "assignee": card.assignee,
+                "created_at": card.created_at.isoformat()
+            } for card in cards],
+            
+            "envelopes": [{
+                "id": env.id,
+                "name": env.name,
+                "card_count": env.card_count,
+                "created_at": env.created_at.isoformat()
+            } for env in envelopes]
+        }
         
-        # Find envelopes without recent activity
-        inactive_envelopes = self._find_inactive_envelopes(session)
+        # Ask LLM to analyze for optimization opportunities
+        prompt = f"""You are an optimization analysis AI. Your task is to analyze the workspace data and identify optimization opportunities.
+
+Here is the data to analyze:
+{json.dumps(analysis_context, indent=2)}
+
+INSTRUCTION:
+Look for these optimization opportunities:
+1. Aging tasks that need attention
+2. Inactive or underutilized envelopes
+3. Workflow bottlenecks
+4. Resource allocation improvements
+5. Organizational structure optimizations
+
+RESPONSE FORMAT:
+Return a valid JSON object with this EXACT structure:
+{{
+  "optimizations": [
+    {{
+      "title": "Brief title here",
+      "description": "Detailed description here",
+      "confidence": 0.8,
+      "related_card_ids": [1, 2],
+      "related_envelope_ids": [1],
+      "is_actionable": true,
+      "suggested_action": "Action description here"
+    }}
+  ]
+}}
+
+REQUIREMENTS:
+- 'confidence' must be a number between 0 and 1
+- 'related_card_ids' and 'related_envelope_ids' must be arrays of integers
+- 'is_actionable' must be true or false
+- Return ONLY the JSON object, no other text
+- Must be valid JSON that can be parsed
+- Do not use any line breaks in string values
+"""
         
-        for envelope in inactive_envelopes:
-            insight = ThinkingInsightCreate(
-                insight_type=InsightType.OPTIMIZATION,
-                title=f"Inactive envelope: '{envelope.name}'",
-                description=f"The '{envelope.name}' envelope hasn't had new activity recently. Consider archiving if no longer relevant.",
-                confidence_score=0.6,
-                related_card_ids=[],
-                related_envelope_ids=[envelope.id],
-                is_actionable=True,
-                suggested_action=f"Review and possibly archive '{envelope.name}' envelope",
-                expires_at=datetime.utcnow() + timedelta(days=30)
-            )
-            insights.append(insight)
+        try:
+            llm_response = self.llm.generate_response(prompt)
+            if not llm_response:
+                raise ValueError("No response from LLM")
+            
+            try:
+                # Clean and parse the response
+                parsed_response = self._clean_llm_response(llm_response)
+                if not isinstance(parsed_response, dict):
+                    raise ValueError("LLM response is not a dictionary")
+                
+                optimizations = parsed_response.get("optimizations", [])
+                if not isinstance(optimizations, list):
+                    raise ValueError("Optimizations is not a list")
+                
+                for opt_data in optimizations:
+                    # Validate required fields
+                    required_fields = ["title", "description", "confidence", "related_card_ids"]
+                    missing_fields = [field for field in required_fields if field not in opt_data]
+                    if missing_fields:
+                        logger.warning(f"Skipping optimization insight due to missing fields: {missing_fields}")
+                        continue
+                        
+                    # Validate data types
+                    if not isinstance(opt_data["confidence"], (int, float)):
+                        logger.warning(f"Invalid confidence score type: {type(opt_data['confidence'])}")
+                        continue
+                        
+                    if not isinstance(opt_data["related_card_ids"], list):
+                        logger.warning(f"Invalid related_card_ids type: {type(opt_data['related_card_ids'])}")
+                        continue
+                    
+                    insight = ThinkingInsightCreate(
+                        insight_type=InsightType.OPTIMIZATION,
+                        title=str(opt_data["title"]),
+                        description=str(opt_data["description"]),
+                        confidence_score=float(opt_data["confidence"]),
+                        related_card_ids=opt_data["related_card_ids"],
+                        related_envelope_ids=opt_data.get("related_envelope_ids", []),
+                        is_actionable=bool(opt_data.get("is_actionable", True)),
+                        suggested_action=str(opt_data.get("suggested_action", "")),
+                        expires_at=datetime.utcnow() + timedelta(days=14)
+                    )
+                    insights.append(insight)
+                    
+            except (ValueError, TypeError, KeyError) as e:
+                logger.error(f"Error processing optimization insight: {e}")
+                logger.debug(f"Raw LLM response: {llm_response}")
+                
+        except Exception as e:
+            logger.error(f"Error generating optimization insights with LLM: {e}")
         
         return insights[:3]  # Limit optimization insights
-    
-    def _group_ideas_by_similarity(self, session: Session) -> Dict[str, List[Card]]:
-        """Group ideas by similar keywords"""
-        ideas = session.query(Card).filter(
-            Card.card_type == CardType.IDEA.value
-        ).all()
-        
-        # Group by common keywords
-        keyword_groups = defaultdict(list)
-        
-        for idea in ideas:
-            for keyword in idea.keywords:
-                if len(keyword.word) > 3:  # Only significant keywords
-                    keyword_groups[keyword.word].append(idea)
-        
-        # Filter groups with multiple ideas
-        return {k: v for k, v in keyword_groups.items() if len(v) >= 3}
-    
-    def _analyze_assignee_workload(self, session: Session) -> Dict[str, int]:
-        """Analyze workload by assignee"""
-        pending_tasks = session.query(Card).filter(
-            Card.card_type == CardType.TASK.value,
-            Card.status == Status.PENDING.value,
-            Card.assignee.isnot(None)
-        ).all()
-        
-        workload = Counter()
-        for task in pending_tasks:
-            workload[task.assignee.lower()] += 1
-        
-        return dict(workload)
-    
-    def _find_overcrowded_envelopes(self, session: Session) -> List[Envelope]:
-        """Find envelopes with too many cards"""
-        return session.query(Envelope).filter(
-            Envelope.card_count > 15,  # Threshold for "overcrowded"
-            Envelope.is_active == True
-        ).all()
-    
-    def _find_scheduling_conflicts(self, session: Session) -> List[Dict[str, Any]]:
-        """Find scheduling conflicts"""
-        conflict_threshold = datetime.utcnow() + timedelta(days=self.config.conflict_detection_days)
-        
-        tasks_with_dates = session.query(Card).filter(
-            Card.card_type == CardType.TASK.value,
-            Card.status.in_([Status.PENDING.value, Status.IN_PROGRESS.value]),
-            Card.assignee.isnot(None),
-            Card.due_date.isnot(None),
-            Card.due_date <= conflict_threshold
-        ).all()
-        
-        # Group by person and date
-        conflicts = defaultdict(lambda: defaultdict(list))
-        for task in tasks_with_dates:
-            date = task.due_date.date()
-            person = task.assignee.lower()
-            conflicts[person][date].append(task)
-        
-        # Find conflicts (more than 2 tasks per person per day)
-        conflict_groups = []
-        for person, dates in conflicts.items():
-            for date, tasks in dates.items():
-                if len(tasks) > 2:
-                    conflict_groups.append({
-                        "person": person,
-                        "date": datetime.combine(date, datetime.min.time()),
-                        "tasks": tasks
-                    })
-        
-        return conflict_groups
-    
-    def _find_duplicate_tasks(self, session: Session) -> List[List[Card]]:
-        """Find potentially duplicate tasks"""
-        pending_tasks = session.query(Card).filter(
-            Card.card_type == CardType.TASK.value,
-            Card.status == Status.PENDING.value
-        ).all()
-        
-        # Simple similarity check based on description words
-        duplicates = []
-        processed = set()
-        
-        for i, task1 in enumerate(pending_tasks):
-            if task1.id in processed:
-                continue
-                
-            similar_tasks = [task1]
-            task1_words = set(task1.description.lower().split())
-            
-            for j, task2 in enumerate(pending_tasks[i+1:], i+1):
-                if task2.id in processed:
-                    continue
-                    
-                task2_words = set(task2.description.lower().split())
-                
-                # Calculate word overlap
-                if len(task1_words) > 0 and len(task2_words) > 0:
-                    overlap = len(task1_words.intersection(task2_words))
-                    similarity = overlap / min(len(task1_words), len(task2_words))
-                    
-                    if similarity > 0.6:  # 60% word overlap threshold
-                        similar_tasks.append(task2)
-                        processed.add(task2.id)
-            
-            if len(similar_tasks) > 1:
-                duplicates.append(similar_tasks)
-                for task in similar_tasks:
-                    processed.add(task.id)
-        
-        return duplicates
     
     def _find_inactive_envelopes(self, session: Session) -> List[Envelope]:
         """Find envelopes without recent activity"""
         inactive_threshold = datetime.utcnow() - timedelta(days=30)
-        
-        # Find envelopes where the most recent card is older than threshold
-        inactive_envelopes = []
-        envelopes = session.query(Envelope).filter(Envelope.is_active == True).all()
-        
-        for envelope in envelopes:
-            most_recent_card = session.query(Card).filter(
-                Card.envelope_id == envelope.id
-            ).order_by(desc(Card.created_at)).first()
-            
-            if not most_recent_card or most_recent_card.created_at < inactive_threshold:
-                inactive_envelopes.append(envelope)
-        
-        return inactive_envelopes
+        return session.query(Envelope).filter(
+            Envelope.is_active == True,
+            ~exists().where(
+                Card.envelope_id == Envelope.id,
+                Card.created_at >= inactive_threshold
+            )
+        ).all()
     
+    
+    def _clean_llm_response(self, response: str) -> dict:
+        """Clean and parse LLM response to ensure valid JSON"""
+        try:
+            if not response or not response.strip():
+                raise ValueError("Empty response from LLM")
+
+            # Extract JSON content from markdown if present
+            response = response.strip()
+            if '```' in response:
+                parts = response.split('```')
+                for part in parts:
+                    cleaned = part.strip()
+                    if cleaned.lower().startswith('json'):
+                        cleaned = cleaned[4:].strip()
+                    if cleaned.startswith('{'):
+                        response = cleaned
+                        break
+                else:
+                    # If no valid JSON found in code blocks, use the original
+                    response = response.replace('```', '').strip()
+            
+            # Remove any remaining JSON language identifier
+            if response.lower().startswith('json'):
+                response = response[4:].strip()
+            
+            # Basic JSON structure validation
+            if not (response.startswith('{') and response.endswith('}')):
+                raise ValueError("Response is not a valid JSON object")
+            
+            # Fix common JSON formatting issues
+            response = re.sub(r'[\n\r\t]', ' ', response)  # Normalize whitespace
+            response = re.sub(r'\s+', ' ', response)  # Collapse multiple spaces
+            response = re.sub(r',\s*([\]}])', r'\1', response)  # Remove trailing commas
+            response = re.sub(r'"\s*:\s*"', '":"', response)  # Fix spacing in key-value pairs
+            
+            # Handle truncated or incomplete JSON
+            if response.count('{') != response.count('}'):
+                raise ValueError("Unmatched braces in JSON")
+            
+            try:
+                return json.loads(response)
+            except json.JSONDecodeError as e:
+                # Try additional cleanup if initial parse fails
+                response = re.sub(r'([{,])\s*([^"\s]+)\s*:', r'\1"\2":', response)  # Quote unquoted keys
+                response = response.replace("'", '"')  # Replace single quotes with double quotes
+                return json.loads(response)
+                
+        except Exception as e:
+            logger.error(f"Error cleaning LLM response: {str(e)}")
+            logger.debug(f"Original response: {response}")
+            raise ValueError(f"Failed to clean and parse LLM response: {str(e)}")
     
     def _convert_insight_to_response(self, insight: ThinkingInsight) -> ThinkingInsightResponse:
         """Convert database insight to response model"""

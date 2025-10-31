@@ -2,9 +2,9 @@
 Database schema and models for the Contextual Personal Assistant
 """
 
-from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, Float, ForeignKey, Table, Boolean
+from sqlalchemy import create_engine, Column, Integer, String, Text, DateTime, Float, ForeignKey, Table, Boolean, event, inspect
 from sqlalchemy.ext.declarative import declarative_base
-from sqlalchemy.orm import relationship, sessionmaker
+from sqlalchemy.orm import relationship, sessionmaker, object_session
 from datetime import datetime
 import json
 
@@ -87,6 +87,12 @@ class Envelope(Base):
     def set_semantic_vector(self, vector):
         """Store semantic vector as JSON"""
         self.semantic_vector = json.dumps(vector)
+
+    def update_card_count(self):
+        """Update the card count for this envelope"""
+        session = object_session(self)
+        if session:
+            self.card_count = session.query(Card).filter(Card.envelope_id == self.id).count()
 
 # Association table for many-to-many relationship between Envelopes and Keywords
 envelope_keywords = Table(
@@ -220,6 +226,11 @@ class DatabaseManager:
         self.engine = create_engine(database_url, echo=False)
         self.SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=self.engine)
         self.create_tables()
+        
+        # Set up event listeners for card count updates
+        event.listen(Card, 'after_insert', self._update_envelope_card_count)
+        event.listen(Card, 'after_delete', self._update_envelope_card_count)
+        event.listen(Card, 'after_update', self._update_envelope_card_count_on_move)
     
     def create_tables(self):
         """Create all database tables"""
@@ -232,3 +243,46 @@ class DatabaseManager:
     def close_session(self, session):
         """Close a database session"""
         session.close()
+    
+    def fix_card_counts(self):
+        """Fix all envelope card counts"""
+        session = self.get_session()
+        try:
+            envelopes = session.query(Envelope).all()
+            for envelope in envelopes:
+                envelope.update_card_count()
+            session.commit()
+        finally:
+            session.close()
+    
+    @staticmethod
+    def _update_envelope_card_count(mapper, connection, target):
+        """Update envelope card count after card insert/delete"""
+        session = object_session(target)
+        if session and target.envelope_id:
+            envelope = session.query(Envelope).get(target.envelope_id)
+            if envelope:
+                envelope.update_card_count()
+    
+    @staticmethod
+    def _update_envelope_card_count_on_move(mapper, connection, target):
+        """Update envelope card counts when a card moves between envelopes"""
+        session = object_session(target)
+        if session:
+            # Get the state change history
+            state = inspect(target)
+            if not state.committed:
+                # Get old and new envelope IDs
+                old_envelope_id = state.attrs.envelope_id.history.deleted[0] if state.attrs.envelope_id.history.deleted else None
+                new_envelope_id = target.envelope_id
+                
+                # Update both old and new envelopes if they exist
+                if old_envelope_id:
+                    old_envelope = session.query(Envelope).get(old_envelope_id)
+                    if old_envelope:
+                        old_envelope.update_card_count()
+                
+                if new_envelope_id:
+                    new_envelope = session.query(Envelope).get(new_envelope_id)
+                    if new_envelope:
+                        new_envelope.update_card_count()

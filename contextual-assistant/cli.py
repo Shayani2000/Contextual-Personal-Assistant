@@ -86,11 +86,9 @@ def process(
 [bold]Status:[/bold] {card.status.value.replace('_', ' ').title()}
 """
                 
-                if card.assignee:
-                    card_info += f"[bold]Assignee:[/bold] {card.assignee.title()}\n"
-                
-                if card.due_date:
-                    card_info += f"[bold]Due Date:[/bold] {card.due_date.strftime('%Y-%m-%d %H:%M')}\n"
+                # Always show assignee and due date fields when present
+                card_info += f"[bold]Assignee:[/bold] {card.assignee.title() if card.assignee else 'Not assigned'}\n"
+                card_info += f"[bold]Due Date:[/bold] {card.due_date.strftime('%Y-%m-%d') if card.due_date else 'No due date'}\n"
                 
                 if card.location:
                     card_info += f"[bold]Location:[/bold] {card.location}\n"

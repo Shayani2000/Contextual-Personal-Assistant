@@ -65,41 +65,78 @@ class ContextManager:
     
     def update_context_from_card(self, card_data: Dict[str, Any]) -> List[UserContextResponse]:
         """
-        Update user context based on a newly created card
+        Update user context based on a newly created card with enhanced context refinement
         """
         session = self.db_manager.get_session()
         try:
             updated_contexts = []
             
-            # Extract entities from card
+            # Extract entities and metadata from card
             entities = card_data.get("additional_entities", {})
             assignee = card_data.get("assignee")
             keywords = card_data.get("keywords", [])
             envelope_id = card_data.get("envelope_id")
+            card_type = card_data.get("type", "").lower()
+            description = card_data.get("description", "")
+            due_date = card_data.get("date")
             
             # Update person contexts
             if assignee:
                 context = self._update_or_create_person_context(session, assignee, envelope_id)
                 updated_contexts.append(self._convert_context_to_response(context))
             
-            # Update organization contexts
+            # Update organization/company contexts from organizations and certain keywords
             organizations = entities.get("organizations", [])
+            company_keywords = ["insurance", "company", "bank", "client", "vendor", "supplier", "business"]
+            
+            # Process organizations
             for org in organizations:
                 context = self._update_or_create_company_context(session, org, envelope_id)
                 updated_contexts.append(self._convert_context_to_response(context))
             
-            # Update theme contexts from keywords
+            # Process potential company-related keywords
             for keyword in keywords:
-                if len(keyword) > 3 and self._is_significant_keyword(keyword):
+                # Check if it's a company-related term
+                is_company = any(company_term in keyword.lower() for company_term in company_keywords)
+                if is_company:
+                    context = self._update_or_create_company_context(session, keyword, envelope_id)
+                    if context:
+                        updated_contexts.append(self._convert_context_to_response(context))
+                elif len(keyword) > 3 and self._is_significant_keyword(keyword):
                     context = self._update_or_create_theme_context(session, keyword, envelope_id)
-                    updated_contexts.append(self._convert_context_to_response(context))
+                    if context:
+                        updated_contexts.append(self._convert_context_to_response(context))
             
             # Update project context if envelope represents a project
             if envelope_id:
                 envelope = session.query(Envelope).get(envelope_id)
-                if envelope and envelope.envelope_type == "project":
-                    context = self._update_or_create_project_context(session, envelope.name, envelope_id)
-                    updated_contexts.append(self._convert_context_to_response(context))
+                if envelope:
+                    if envelope.envelope_type == "project":
+                        context = self._update_or_create_project_context(session, envelope.name, envelope_id)
+                        updated_contexts.append(self._convert_context_to_response(context))
+                    
+                    # Cross-reference with other cards in the envelope
+                    related_cards = session.query(Card).filter(
+                        Card.envelope_id == envelope_id,
+                        Card.id != card_data.get("id")  # Exclude current card
+                    ).all()
+                    
+                    # Update context based on card relationships
+                    if related_cards:
+                        for related_card in related_cards:
+                            # Check for shared themes or people
+                            if related_card.assignee and related_card.assignee == assignee:
+                                self._strengthen_person_context(session, assignee)
+                            
+                            # Check for related keywords
+                            if related_card.keywords:
+                                common_keywords = set(keywords).intersection(set(related_card.keywords))
+                                for keyword in common_keywords:
+                                    if self._is_significant_keyword(keyword):
+                                        context = self._update_or_create_theme_context(session, keyword, envelope_id)
+                                        if context:
+                                            context.relevance_score = min(context.relevance_score + 0.1, 1.0)
+                                            updated_contexts.append(self._convert_context_to_response(context))
             
             session.commit()
             return updated_contexts
@@ -183,14 +220,30 @@ class ContextManager:
         finally:
             session.close()
     
+    # Context type indicators
+    ITEM_INDICATORS = {'buy', 'purchase', 'get', 'store', 'shop', 'groceries', 'item', 'product', 'food'}
+    ACTION_INDICATORS = {'do', 'make', 'create', 'update', 'change', 'schedule', 'plan', 'organize'}
+    TOPIC_INDICATORS = {'about', 'regarding', 'concerning', 'project', 'task', 'meeting', 'discussion'}
+    
+    # Category-specific indicators
+    GROCERY_INDICATORS = {'groceries', 'food', 'milk', 'bread', 'eggs', 'coffee', 'shopping'}
+    WORK_INDICATORS = {'meeting', 'project', 'review', 'deadline', 'report', 'presentation'}
+    TRAVEL_INDICATORS = {'flight', 'book', 'travel', 'ticket', 'conference'}
+    
     def get_context_for_text(self, text: str, limit: int = 5) -> List[UserContextResponse]:
         """
         Get relevant context based on input text for better processing
         """
         session = self.db_manager.get_session()
         try:
+        
             # Extract keywords from text
             words = set(text.lower().split())
+            
+            # Analyze context indicators
+            has_item_context = any(word in self.ITEM_INDICATORS for word in words)
+            has_action_context = any(word in self.ACTION_INDICATORS for word in words)
+            has_topic_context = any(word in self.TOPIC_INDICATORS for word in words)
             
             # Find contexts that match the text
             relevant_contexts = []
@@ -199,25 +252,41 @@ class ContextManager:
             ).order_by(desc(UserContext.relevance_score)).all()
             
             for context in contexts:
-                # Check if context name appears in text
+                # Base relevance score
+                relevance_score = 0.0
+                
+                # Check for direct name match
                 if context.name.lower() in text.lower():
+                    relevance_score = max(relevance_score, 1.0)
                     context.relevance_score += 0.1  # Boost for direct mention
-                    relevant_contexts.append((context, 1.0))
+                
+                # Check for context type alignment
+                if context.context_type == ContextType.THEME.value:
+                    if has_item_context and any(word in self.ITEM_INDICATORS for word in context.name.lower().split()):
+                        relevance_score = max(relevance_score, 0.8)
+                    elif has_action_context and any(word in self.ACTION_INDICATORS for word in context.name.lower().split()):
+                        relevance_score = max(relevance_score, 0.7)
+                    elif has_topic_context and any(word in self.TOPIC_INDICATORS for word in context.name.lower().split()):
+                        relevance_score = max(relevance_score, 0.6)
                 
                 # Check for keyword overlap
                 context_keywords = set(context.name.lower().split())
                 overlap = len(words.intersection(context_keywords))
                 if overlap > 0:
-                    relevance = overlap / len(context_keywords)
-                    relevant_contexts.append((context, relevance))
-            
+                    overlap_score = overlap / len(context_keywords)
+                    relevance_score = max(relevance_score, overlap_score)
+                
+                if relevance_score > 0:
+                    relevant_contexts.append((context, relevance_score))
             # Sort by relevance and return top matches
             relevant_contexts.sort(key=lambda x: x[1], reverse=True)
             
-            return [
+            contexts_to_return = [
                 self._convert_context_to_response(context[0]) 
                 for context in relevant_contexts[:limit]
             ]
+            
+            return contexts_to_return
             
         finally:
             session.close()
@@ -250,6 +319,18 @@ class ContextManager:
         finally:
             session.close()
     
+    def _strengthen_person_context(self, session: Session, person_name: str) -> None:
+        """Strengthen the context for a person based on repeated interactions"""
+        context = session.query(UserContext).filter(
+            UserContext.context_type == ContextType.PERSON.value,
+            UserContext.name == person_name.lower()
+        ).first()
+        
+        if context:
+            # Increase relevance score more significantly for repeated interactions
+            context.relevance_score = min(context.relevance_score + 0.15, 1.0)
+            context.last_referenced = datetime.utcnow()
+    
     def _update_or_create_person_context(
         self, 
         session: Session, 
@@ -257,7 +338,17 @@ class ContextManager:
         envelope_id: Optional[int]
     ) -> UserContext:
         """Update or create person context"""
+        # Filter out non-person categories
+        non_person_categories = {'groceries', 'shopping', 'tasks', 'items', 'list', 'reminder', 'bill', 'payment'}
         
+        # Check if name is a non-person category
+        if person_name.lower() in non_person_categories:
+            return self._update_or_create_theme_context(session, person_name, envelope_id)
+        
+        # Additional filters for common non-person terms
+        if any(term in person_name.lower() for term in ['list', 'task', 'note', 'reminder']):
+            return self._update_or_create_theme_context(session, person_name, envelope_id)
+
         context = session.query(UserContext).filter(
             UserContext.context_type == ContextType.PERSON.value,
             UserContext.name == person_name.lower()
@@ -288,9 +379,24 @@ class ContextManager:
     ) -> UserContext:
         """Update or create company context"""
         
+        # Handle common company suffixes
+        company_suffixes = ["inc", "corp", "ltd", "llc", "company", "co", "corporation"]
+        company_keywords = ["insurance", "bank", "financial", "healthcare", "technology"]
+        
+        name_parts = company_name.lower().split()
+        
+        # Remove company suffixes for matching
+        clean_name = ' '.join(word for word in name_parts 
+                            if word not in company_suffixes)
+        
+        # Check if it's a business term without proper company context
+        if clean_name in company_keywords:
+            # This is a general business category, treat it as a theme instead
+            return self._update_or_create_theme_context(session, company_name, envelope_id)
+        
         context = session.query(UserContext).filter(
             UserContext.context_type == ContextType.COMPANY.value,
-            UserContext.name == company_name.lower()
+            UserContext.name == clean_name
         ).first()
         
         if context:
@@ -299,7 +405,7 @@ class ContextManager:
         else:
             context = UserContext(
                 context_type=ContextType.COMPANY.value,
-                name=company_name.lower(),
+                name=clean_name,
                 description=f"Company: {company_name}",
                 relevance_score=0.7,
                 related_envelope_id=envelope_id
@@ -314,22 +420,64 @@ class ContextManager:
         theme: str, 
         envelope_id: Optional[int]
     ) -> UserContext:
-        """Update or create theme context"""
+        """Update or create theme context with improved categorization"""
         
+        # Define categories of themes
+        financial_terms = {"budget", "payment", "invoice", "bill", "expense", "cost", "price", "money", "financial"}
+        task_terms = {"report", "review", "meeting", "deadline", "schedule", "presentation"}
+        status_terms = {"pending", "progress", "completed", "done", "todo", "waiting"}
+        
+        theme_lower = theme.lower()
+        theme_words = set(theme_lower.split())
+        
+        # Skip if the theme is too generic or status-related
+        if theme_lower in status_terms:
+            return None
+            
+        # Check for specific category indicators
+        is_grocery = bool(theme_words.intersection(self.GROCERY_INDICATORS))
+        is_work = bool(theme_words.intersection(self.WORK_INDICATORS))
+        is_travel = bool(theme_words.intersection(self.TRAVEL_INDICATORS))
+            
         context = session.query(UserContext).filter(
             UserContext.context_type == ContextType.THEME.value,
-            UserContext.name == theme.lower()
+            UserContext.name == theme_lower
         ).first()
         
         if context:
             context.last_referenced = datetime.utcnow()
-            context.relevance_score = min(context.relevance_score + 0.05, 1.0)
+            
+            # Adjust relevance based on category
+            if is_grocery or is_work or is_travel:
+                context.relevance_score = min(context.relevance_score + 0.2, 1.0)
+            elif theme_lower in financial_terms or theme_lower in task_terms:
+                context.relevance_score = min(context.relevance_score + 0.15, 1.0)
+            else:
+                context.relevance_score = min(context.relevance_score + 0.05, 1.0)
         else:
+            # Set initial relevance based on category
+            if is_grocery:
+                context_type = "PERSONAL"
+                initial_relevance = 0.7
+                description = f"Personal: {theme}"
+            elif is_work:
+                context_type = "WORK"
+                initial_relevance = 0.8
+                description = f"Work: {theme}"
+            elif is_travel:
+                context_type = "TRAVEL"
+                initial_relevance = 0.7
+                description = f"Travel: {theme}"
+            else:
+                context_type = "THEME"
+                initial_relevance = 0.4 if theme_lower not in financial_terms else 0.6
+                description = f"Theme: {theme}"
+            
             context = UserContext(
-                context_type=ContextType.THEME.value,
-                name=theme.lower(),
-                description=f"Theme: {theme}",
-                relevance_score=0.4,
+                context_type=context_type,
+                name=theme_lower,
+                description=description,
+                relevance_score=initial_relevance,
                 related_envelope_id=envelope_id
             )
             session.add(context)
@@ -365,12 +513,22 @@ class ContextManager:
         return context
     
     def _is_significant_keyword(self, keyword: str) -> bool:
-        """Determine if a keyword is significant enough to track"""
-        # Filter out common words and short keywords
+        """Determine if a keyword is significant enough to track and categorize it appropriately"""
+        # Common words to filter out
         common_words = {
             "the", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by",
             "this", "that", "these", "those", "what", "when", "where", "why", "how",
-            "can", "will", "should", "would", "could", "may", "might", "must"
+            "can", "will", "should", "would", "could", "may", "might", "must",
+            # Time-related terms
+            "day", "week", "month", "year", "today", "tomorrow", "tonight",
+            # General action words
+            "get", "make", "do", "go", "come", "take", "give", "find",
+            # Common task-related words
+            "task", "todo", "done", "pending", "list", "item",
+            # Quantity words
+            "many", "much", "few", "several", "some", "any",
+            # Common context words
+            "groceries", "shopping", "meeting", "schedule", "review"
         }
         
         return (
@@ -404,44 +562,65 @@ class ContextManager:
     def _get_most_active_people(self, session: Session) -> List[Dict[str, Any]]:
         """Get most active people based on recent interactions"""
         recent_threshold = datetime.utcnow() - timedelta(days=30)
+        non_person_categories = {'groceries', 'shopping', 'tasks', 'items', 'list', 'reminder'}
         
+        # Get only genuine person contexts (excluding non-person categories)
         people_contexts = session.query(UserContext).filter(
             UserContext.context_type == ContextType.PERSON.value,
             UserContext.is_active == True,
-            UserContext.last_referenced >= recent_threshold
+            UserContext.last_referenced >= recent_threshold,
+            ~UserContext.name.in_([name for name in non_person_categories])  # Exclude non-person categories
         ).order_by(desc(UserContext.relevance_score)).limit(10).all()
         
         result = []
         for context in people_contexts:
-            # Count related cards
+            # Count related cards including case-insensitive matches
             card_count = session.query(Card).filter(
-                Card.assignee == context.name,
+                func.lower(Card.assignee) == context.name.lower(),
                 Card.created_at >= recent_threshold
             ).count()
             
-            result.append({
-                "name": context.name.title(),
-                "relevance_score": context.relevance_score,
-                "card_count": card_count,
-                "last_referenced": context.last_referenced
-            })
+            if card_count > 0 or context.relevance_score > 0.5:  # Only include if there are cards or high relevance
+                result.append({
+                    "name": context.name.title(),
+                    "relevance_score": context.relevance_score,
+                    "card_count": card_count,
+                    "last_referenced": context.last_referenced
+                })
         
         return result
     
     def _get_trending_themes(self, session: Session) -> List[Dict[str, Any]]:
-        """Get trending themes based on keyword frequency"""
+        """Get trending themes based on keyword frequency and actual occurrences"""
         recent_threshold = datetime.utcnow() - timedelta(days=14)
         
-        # Get keywords from recent cards
-        keywords = session.query(Keyword).join(Keyword.cards).filter(
+        # Get keywords and their actual occurrences in recent cards
+        subquery = session.query(
+            Keyword.word,
+            func.count(Card.id).label('actual_count')
+        ).join(
+            Keyword.cards
+        ).filter(
             Card.created_at >= recent_threshold
-        ).order_by(desc(Keyword.frequency)).limit(20).all()
+        ).group_by(
+            Keyword.word
+        ).subquery()
+        
+        # Get keywords with their base frequency and actual counts
+        keywords = session.query(
+            Keyword,
+            subquery.c.actual_count
+        ).join(
+            subquery,
+            Keyword.word == subquery.c.word
+        ).order_by(desc(subquery.c.actual_count)).limit(20).all()
         
         result = []
-        for keyword in keywords:
+        for keyword, actual_count in keywords:
+            # Use actual count instead of stored frequency
             result.append({
                 "theme": keyword.word.title(),
-                "frequency": keyword.frequency,
+                "frequency": actual_count or 0,  # Fallback to 0 if None
                 "importance_score": keyword.importance_score
             })
         
@@ -481,29 +660,104 @@ class ContextManager:
         return result
     
     def _analyze_context_evolution(self, session: Session) -> Dict[str, Any]:
-        """Analyze how context has evolved over time"""
-        # This is a simplified analysis - could be expanded significantly
-        now = datetime.utcnow()
-        week_ago = now - timedelta(days=7)
-        month_ago = now - timedelta(days=30)
-        
-        # Count contexts created in different periods
-        recent_contexts = session.query(UserContext).filter(
-            UserContext.created_at >= week_ago
-        ).count()
-        
-        monthly_contexts = session.query(UserContext).filter(
-            UserContext.created_at >= month_ago
-        ).count()
-        
-        total_contexts = session.query(UserContext).count()
-        
-        return {
-            "total_contexts": total_contexts,
-            "monthly_new": monthly_contexts,
-            "weekly_new": recent_contexts,
-            "growth_rate": (monthly_contexts / max(total_contexts - monthly_contexts, 1)) * 100
-        }
+        """Analyze how context has evolved over time with category tracking"""
+        try:
+            now = datetime.utcnow()
+            week_ago = now - timedelta(days=7)
+            month_ago = now - timedelta(days=30)
+            
+            # Get active contexts with their types for different time periods
+            recent_contexts = session.query(
+                UserContext.context_type,
+                func.count(UserContext.id).label('count')
+            ).filter(
+                UserContext.created_at >= week_ago,
+                UserContext.is_active == True
+            ).group_by(UserContext.context_type).all()
+            
+            monthly_contexts = session.query(
+                UserContext.context_type,
+                func.count(UserContext.id).label('count')
+            ).filter(
+                UserContext.created_at >= month_ago
+            ).group_by(UserContext.context_type).all()
+            
+            total_by_type = session.query(
+                UserContext.context_type,
+                func.count(UserContext.id).label('count')
+            ).group_by(UserContext.context_type).all()
+            
+            # Convert to dictionary for easier access
+            recent_counts = {str(t): c for t, c in recent_contexts}
+            monthly_counts = {str(t): c for t, c in monthly_contexts}
+            total_counts = {str(t): c for t, c in total_by_type}
+            
+            # Calculate growth rates and trends by type
+            growth_rates = {}
+            trend_data = {}
+            
+            for context_type in total_counts.keys():
+                current_count = monthly_counts.get(context_type, 0)
+                old_count = total_counts[context_type] - current_count
+                
+                # Calculate growth rate safely
+                if old_count > 0:
+                    growth_rate = (current_count / old_count) * 100
+                elif current_count > 0:
+                    growth_rate = 100  # New type with some contexts
+                else:
+                    growth_rate = 0    # No growth
+                
+                growth_rates[context_type] = round(growth_rate, 2)
+                
+                # Calculate trend score
+                recent_count = recent_counts.get(context_type, 0)
+                trend_score = (
+                    growth_rates[context_type] * 0.6 +  # Weight growth rate at 60%
+                    recent_count * 0.4                  # Weight recent activity at 40%
+                )
+                
+                trend_data[context_type] = {
+                    'type': context_type,
+                    'growth_rate': growth_rates[context_type],
+                    'recent_count': recent_count,
+                    'monthly_count': current_count,
+                    'total_count': total_counts[context_type],
+                    'trend_score': round(trend_score, 2)
+                }
+            
+            # Sort trending categories by trend score
+            trending_categories = sorted(
+                trend_data.values(),
+                key=lambda x: x['trend_score'],
+                reverse=True
+            )
+            
+            return {
+                "total_contexts": sum(total_counts.values()),
+                "contexts_by_type": {
+                    "recent": dict(recent_counts),
+                    "monthly": dict(monthly_counts),
+                    "total": dict(total_counts)
+                },
+                "growth_rates": growth_rates,
+                "trending_categories": trending_categories,
+                "trend_data": trend_data
+            }
+            
+        except Exception as e:
+            logger.error(f"Error analyzing context evolution: {e}")
+            return {
+                "total_contexts": 0,
+                "contexts_by_type": {
+                    "recent": {},
+                    "monthly": {},
+                    "total": {}
+                },
+                "growth_rates": {},
+                "trending_categories": [],
+                "error": str(e)
+            }
     
     def _analyze_collaboration_patterns(self, session: Session) -> Dict[str, Any]:
         """Analyze collaboration patterns between people"""
